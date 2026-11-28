@@ -1,0 +1,512 @@
+"""Dairy business logic: setup, customers, rates, collections and the customer ledger.
+
+Every write is a device *operation* (`apply_op`) carrying a unique op_id, so the same code path
+serves online requests and offline sync, and each operation is applied at most once.
+"""
+from __future__ import annotations
+
+import json
+import logging
+from datetime import date, datetime, timedelta
+
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from .errors import DomainError
+from .locations import STATE, LocationService
+from .permissions import (
+    P_BALANCES_MODIFY, P_BALANCES_VIEW, P_COLLECTIONS_CREATE, P_COLLECTIONS_DELETE, P_COLLECTIONS_VIEW_ALL,
+    P_CUSTOMERS_MANAGE, P_RATES_MANAGE, P_SETTINGS_MANAGE, can,
+)
+from .rate_engine import RateConfig, RateEngine
+from .schema import (
+    FARMER_TYPES, MILK_TYPES, ROLE_ADMIN, SHIFTS, Collection, Customer, Dairy, LedgerEntry, ProcessedOp, RateConfigRow, User, new_id, utcnow,
+)
+
+log = logging.getLogger("mydairy.service")
+NAME_CHANGE_DAYS = 30
+MAX_QTY = 5000.0
+MAX_AMOUNT_PAISE = 10_00_00_000  # ₹1 crore per manual transaction
+
+
+# ---------- helpers ----------
+def _need(user: User, perm: str) -> None:
+    if not can(user.role, perm):
+        raise DomainError("forbidden", "You do not have permission for this action", 403)
+
+
+def _dairy_id(user: User) -> int:
+    if user.dairy_id is None:
+        raise DomainError("setup_required", "Complete the dairy setup first", 409)
+    return user.dairy_id
+
+
+def _next_rev(s: Session, dairy_id: int) -> int:
+    """Atomically bump the dairy change counter (row-locked until commit)."""
+    s.execute(update(Dairy).where(Dairy.id == dairy_id).values(rev=Dairy.rev + 1))
+    return s.scalar(select(Dairy.rev).where(Dairy.id == dairy_id))
+
+
+def _text(v, field: str, max_len: int, required: bool = False) -> str:
+    v = "" if v is None else str(v).strip()
+    if required and not v:
+        raise DomainError("required", f"{field} is required", 422)
+    if len(v) > max_len:
+        raise DomainError("too_long", f"{field} is too long", 422)
+    return v
+
+
+def _num(v, field: str) -> float:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        raise DomainError("invalid_number", f"{field} must be a number", 422)
+    if f != f or f in (float("inf"), float("-inf")):
+        raise DomainError("invalid_number", f"{field} must be a number", 422)
+    return f
+
+
+def _uuid(v, field: str = "id") -> str:
+    import uuid
+    try:
+        return str(uuid.UUID(str(v)))
+    except (ValueError, TypeError):
+        raise DomainError("invalid_id", f"{field} must be a UUID", 422)
+
+
+def _date(v, field: str = "date") -> date:
+    try:
+        d = date.fromisoformat(str(v))
+    except ValueError:
+        raise DomainError("invalid_date", f"{field} must be YYYY-MM-DD", 422)
+    if d > utcnow().date() + timedelta(days=1):
+        raise DomainError("future_date", "Date cannot be in the future", 422)
+    return d
+
+
+def _dt(v) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).replace(tzinfo=None) if v else None
+    except ValueError:
+        return None
+
+
+def _paise(v, field: str = "amount") -> int:
+    p = round(_num(v, field) * 100)
+    if p <= 0 or p > MAX_AMOUNT_PAISE:
+        raise DomainError("invalid_amount", "Enter a valid amount", 422)
+    return p
+
+
+def _iso(d: datetime | None) -> str | None:
+    return d.isoformat() + "Z" if d else None
+
+
+# ---------- serializers ----------
+def dairy_dict(d: Dairy) -> dict:
+    next_change = d.name_changed_at + timedelta(days=NAME_CHANGE_DAYS) if d.name_changed_at else None
+    return {
+        "id": d.id, "name": d.name, "logo_url": d.logo_url, "state": d.state,
+        "district_code": d.district_code, "district_name": d.district_name,
+        "taluka_code": d.taluka_code, "taluka_name": d.taluka_name,
+        "village_code": d.village_code, "village_name": d.village_name, "village_name_mr": d.village_name_mr,
+        "name_change_allowed_at": _iso(next_change) if next_change and next_change > utcnow() else None,
+        "created_at": _iso(d.created_at),
+    }
+
+
+def customer_dict(c: Customer, full: bool) -> dict:
+    out = {"id": c.id, "number": c.number, "name": c.name, "village": c.village, "milk_type": c.milk_type, "active": c.active, "rev": c.rev}
+    if full:  # Milk Collectors only ever receive the basic fields above
+        out.update(phone=c.phone, address=c.address, bank_account=c.bank_account, ifsc=c.ifsc,
+                   created_at=_iso(c.created_at), updated_at=_iso(c.updated_at))
+    return out
+
+
+def collection_dict(c: Collection) -> dict:
+    return {"id": c.id, "customer_id": c.customer_id, "date": c.date.isoformat(), "shift": c.shift, "milk_type": c.milk_type, "qty": c.qty,
+            "fat": c.fat, "snf": c.snf, "rate": c.rate_paise / 100, "amount": c.amount_paise / 100,
+            "created_by": c.created_by, "created_at": _iso(c.created_at), "voided": c.voided_at is not None, "rev": c.rev}
+
+
+def ledger_dict(e: LedgerEntry) -> dict:
+    return {"id": e.id, "customer_id": e.customer_id, "type": e.type, "amount": e.amount_paise / 100,
+            "collection_id": e.collection_id, "reason": e.reason, "date": e.txn_date.isoformat(),
+            "created_by": e.created_by, "created_at": _iso(e.created_at), "rev": e.rev}
+
+
+class DairyService:
+    def __init__(self, locations: LocationService):
+        self.locations = locations
+
+    # ---------- setup & dairy profile ----------
+    def _location(self, p: dict) -> dict:
+        if p.get("state") != STATE:
+            raise DomainError("invalid_location", "Only Maharashtra is supported", 422)
+        loc = self.locations.resolve(str(p.get("district_code", "")), str(p.get("taluka_code", "")), str(p.get("village_code", "")))
+        if not loc:
+            raise DomainError("invalid_location", "Select a valid district, taluka and village", 422)
+        return {"state": STATE, "district_code": str(p["district_code"]), "taluka_code": str(p["taluka_code"]),
+                "village_code": str(p["village_code"]), **loc}
+
+    def setup(self, s: Session, user: User, p: dict) -> dict:
+        """Mandatory first-run setup: creates the dairy and makes this user its one Admin."""
+        if user.dairy_id is not None:
+            raise DomainError("setup_done", "Setup is already complete", 409)
+        if user.role != ROLE_ADMIN:
+            raise DomainError("forbidden", "Only an Admin can set up a dairy", 403)
+        user_name = _text(p.get("user_name"), "Your name", 120, required=True)
+        dairy = Dairy(name=_text(p.get("dairy_name"), "Dairy name", 120, required=True), **self._location(p))
+        s.add(dairy)
+        s.flush()
+        user.name, user.dairy_id = user_name, dairy.id
+        if p.get("language") in ("en", "mr"):
+            user.language = p["language"]
+        s.add(RateConfigRow(dairy_id=dairy.id, config=json.dumps(RateConfig().to_dict()), updated_by=user.id, rev=_next_rev(s, dairy.id)))
+        s.commit()
+        return dairy_dict(dairy)
+
+    def get_dairy(self, s: Session, user: User) -> dict:
+        return dairy_dict(s.get(Dairy, _dairy_id(user)))
+
+    def update_dairy(self, s: Session, user: User, p: dict) -> dict:
+        _need(user, P_SETTINGS_MANAGE)
+        d = s.get(Dairy, _dairy_id(user))
+        if "name" in p:
+            name = _text(p["name"], "Dairy name", 120, required=True)
+            if name != d.name:
+                # Online-only and checked on the server, so the monthly limit cannot be bypassed offline.
+                if d.name_changed_at and d.name_changed_at + timedelta(days=NAME_CHANGE_DAYS) > utcnow():
+                    raise DomainError("name_change_locked", "The dairy name can be changed only once a month", 409)
+                d.name, d.name_changed_at = name, utcnow()
+        if any(k in p for k in ("district_code", "taluka_code", "village_code")):
+            for k, v in self._location({"state": STATE, **p}).items():
+                setattr(d, k, v)
+        s.commit()
+        return dairy_dict(d)
+
+    def update_profile(self, s: Session, user: User, p: dict) -> User:
+        if "name" in p:
+            user.name = _text(p["name"], "Name", 120, required=True)
+        if "language" in p:
+            if p["language"] not in ("en", "mr"):
+                raise DomainError("invalid_language", "Unsupported language", 422)
+            user.language = p["language"]
+        s.commit()
+        return user
+
+    # ---------- rates ----------
+    @staticmethod
+    def _charts(row: RateConfigRow | None) -> dict:
+        """Stored charts by milk type. A milk type without its own chart uses the cow chart."""
+        data = json.loads(row.config) if row else RateConfig().to_dict()
+        return {"cow": data} if "base_fat" in data else data
+
+    def rate_config(self, s: Session, dairy_id: int, milk_type: str = "cow") -> RateConfig:
+        charts = self._charts(s.get(RateConfigRow, dairy_id))
+        return RateConfig.from_dict(charts.get(milk_type) or charts["cow"])
+
+    def rate_configs(self, s: Session, dairy_id: int) -> dict:
+        return {m: self.rate_config(s, dairy_id, m).to_dict() for m in MILK_TYPES}
+
+    def _op_rates_save(self, s: Session, user: User, p: dict) -> dict:
+        _need(user, P_RATES_MANAGE)
+        milk_type = p.get("milk_type", "cow")
+        if milk_type not in MILK_TYPES:
+            raise DomainError("invalid_milk_type", "Milk type must be cow or buffalo", 422)
+        try:
+            cfg = RateConfig.from_dict(p.get("config") or {})
+            nums = [cfg.base_fat, cfg.base_snf, cfg.base_price, cfg.max_fat, cfg.max_snf]
+            nums += [x for sl in cfg.fat_slabs + cfg.snf_slabs for x in (sl.upto, sl.increment)]
+            ok = all(isinstance(n, (int, float)) and 0 <= n < 10000 for n in nums) and cfg.max_fat >= cfg.base_fat and cfg.max_snf >= cfg.base_snf
+        except (TypeError, ValueError):
+            ok = False
+        if not ok:
+            raise DomainError("invalid_rate_config", "Rate configuration is not valid", 422)
+        row = s.get(RateConfigRow, user.dairy_id)
+        charts = {**self._charts(row), milk_type: cfg.to_dict()}
+        row.config, row.updated_by, row.rev = json.dumps(charts), user.id, _next_rev(s, user.dairy_id)
+        return {"milk_type": milk_type, "config": cfg.to_dict()}
+
+    # ---------- customers ----------
+    def _customer(self, s: Session, user: User, cid) -> Customer:
+        c = s.get(Customer, _uuid(cid, "customer_id"))
+        if not c or c.dairy_id != user.dairy_id:
+            raise DomainError("customer_not_found", "Customer not found", 404)
+        return c
+
+    def _customer_fields(self, p: dict, c: Customer) -> None:
+        if "name" in p:
+            c.name = _text(p["name"], "Name", 120, required=True)
+        if "phone" in p:
+            phone = _text(p["phone"], "Mobile", 15)
+            if phone and not (len(phone) == 10 and phone.isdigit() and phone[0] in "6789"):
+                raise DomainError("invalid_phone", "Enter a valid 10-digit mobile number", 422)
+            c.phone = phone
+        if "milk_type" in p:
+            if p["milk_type"] not in FARMER_TYPES:
+                raise DomainError("invalid_milk_type", "Farmer type must be cow, buffalo or both", 422)
+            c.milk_type = p["milk_type"]
+        for k, n in (("village", 160), ("address", 500), ("bank_account", 40), ("ifsc", 20)):
+            if k in p:
+                setattr(c, k, _text(p[k], k, n))
+
+    def _op_customer_create(self, s: Session, user: User, p: dict) -> dict:
+        _need(user, P_CUSTOMERS_MANAGE)
+        cid = _uuid(p.get("id"))
+        if s.get(Customer, cid):
+            raise DomainError("duplicate_id", "This customer already exists", 409)
+        nxt = (s.scalar(select(func.max(Customer.number)).where(Customer.dairy_id == user.dairy_id)) or 0) + 1
+        number = nxt
+        if p.get("number") not in (None, ""):
+            number = int(_num(p["number"], "Customer number"))
+            if number <= 0 or number > 9_999_999:
+                raise DomainError("invalid_customer_number", "Enter a valid customer number", 422)
+            if s.scalar(select(Customer.id).where(Customer.dairy_id == user.dairy_id, Customer.number == number)):
+                raise DomainError("customer_number_taken", f"Customer number {number} is already in use", 409)
+        c = Customer(id=cid, dairy_id=user.dairy_id, number=number, name="", milk_type="cow", created_by=user.id)
+        self._customer_fields({"name": p.get("name"), **p}, c)
+        c.rev = _next_rev(s, user.dairy_id)
+        s.add(c)
+        return {"customer": customer_dict(c, True)}
+
+    def _op_customer_update(self, s: Session, user: User, p: dict) -> dict:
+        _need(user, P_CUSTOMERS_MANAGE)
+        c = self._customer(s, user, p.get("id"))
+        self._customer_fields(p, c)
+        if "active" in p:
+            c.active = bool(p["active"])
+        c.rev = _next_rev(s, user.dairy_id)
+        return {"customer": customer_dict(c, True)}
+
+    # ---------- collections ----------
+    def _post(self, s: Session, user: User, *, id: str, customer_id: str, type: str, amount_paise: int, txn_date: date,
+              reason: str = "", collection_id: str | None = None, client_created_at=None) -> LedgerEntry:
+        e = LedgerEntry(id=id, dairy_id=user.dairy_id, customer_id=customer_id, type=type, amount_paise=amount_paise,
+                        txn_date=txn_date, reason=reason, collection_id=collection_id, created_by=user.id,
+                        client_created_at=client_created_at, rev=_next_rev(s, user.dairy_id))
+        s.add(e)
+        return e
+
+    def _op_collection_create(self, s: Session, user: User, p: dict) -> dict:
+        _need(user, P_COLLECTIONS_CREATE)
+        cid = _uuid(p.get("id"))
+        if s.get(Collection, cid):
+            raise DomainError("duplicate_id", "This collection already exists", 409)
+        cust = self._customer(s, user, p.get("customer_id"))
+        if p.get("shift") not in SHIFTS:
+            raise DomainError("invalid_shift", "Shift must be day or night", 422)
+        qty, fat, snf = _num(p.get("qty"), "Quantity"), _num(p.get("fat"), "Fat"), _num(p.get("snf"), "SNF")
+        if not (0 < qty <= MAX_QTY):
+            raise DomainError("invalid_qty", "Enter a valid quantity", 422)
+        # Milk type: sent by the device, otherwise taken from the farmer type.
+        milk_type = p.get("milk_type") or (cust.milk_type if cust.milk_type in MILK_TYPES else None)
+        if milk_type not in MILK_TYPES:
+            raise DomainError("milk_type_required", "Select cow or buffalo milk", 422)
+        try:  # the server's rate chart is authoritative
+            rate = RateEngine(self.rate_config(s, user.dairy_id, milk_type)).rate(fat, snf)
+        except ValueError:
+            raise DomainError("below_base_quality", "Fat/SNF is below the base quality", 422)
+        rate_paise = round(rate * 100)
+        when = _dt(p.get("client_created_at"))
+        col = Collection(id=cid, dairy_id=user.dairy_id, customer_id=cust.id, date=_date(p.get("date")), shift=p["shift"], milk_type=milk_type,
+                         qty=round(qty, 2), fat=round(fat, 2), snf=round(snf, 2), rate_paise=rate_paise,
+                         amount_paise=round(round(qty, 2) * rate_paise), created_by=user.id, client_created_at=when,
+                         rev=_next_rev(s, user.dairy_id))
+        s.add(col)
+        if not cust.active:  # supplying milk again reactivates an inactive customer
+            cust.active, cust.rev = True, _next_rev(s, user.dairy_id)
+        s.flush()
+        self._post(s, user, id=new_id(), customer_id=cust.id, type="collection", amount_paise=col.amount_paise,
+                   txn_date=col.date, collection_id=col.id, client_created_at=when)
+        return self._with_balance(s, user, col)
+
+    def _with_balance(self, s: Session, user: User, col: Collection) -> dict:
+        out = {"collection": collection_dict(col)}
+        if can(user.role, P_BALANCES_VIEW):  # Milk Collectors never receive financial information
+            s.flush()
+            out["balance"] = self.balance(s, col.customer_id)
+        return out
+
+    def _op_collection_void(self, s: Session, user: User, p: dict) -> dict:
+        _need(user, P_COLLECTIONS_DELETE)
+        col = s.get(Collection, _uuid(p.get("id")))
+        if not col or col.dairy_id != user.dairy_id:
+            raise DomainError("collection_not_found", "Collection not found", 404)
+        if col.voided_at is None:
+            col.voided_at, col.voided_by, col.rev = utcnow(), user.id, _next_rev(s, user.dairy_id)
+            s.flush()
+            self._post(s, user, id=new_id(), customer_id=col.customer_id, type="collection_void", amount_paise=-col.amount_paise,
+                       txn_date=col.date, collection_id=col.id, reason=_text(p.get("reason"), "Reason", 300))
+        return self._with_balance(s, user, col)
+
+    # ---------- manual ledger transactions (Admin only) ----------
+    def _op_ledger_adjust(self, s: Session, user: User, p: dict) -> dict:
+        _need(user, P_BALANCES_MODIFY)
+        direction = p.get("direction")
+        if direction not in ("credit", "debit"):
+            raise DomainError("invalid_direction", "Direction must be credit or debit", 422)
+        amt = _paise(p.get("amount"))
+        cust = self._customer(s, user, p.get("customer_id"))
+        e = self._post(s, user, id=_uuid(p.get("id")), customer_id=cust.id, type=f"adjustment_{direction}",
+                       amount_paise=amt if direction == "credit" else -amt, txn_date=_date(p.get("date")),
+                       reason=_text(p.get("reason"), "Reason", 300, required=True), client_created_at=_dt(p.get("client_created_at")))
+        s.flush()
+        return {"entry": ledger_dict(e), "balance": self.balance(s, cust.id)}
+
+    def _op_ledger_payment(self, s: Session, user: User, p: dict) -> dict:
+        """Money paid by the dairy to the farmer (reduces what the dairy owes)."""
+        _need(user, P_BALANCES_MODIFY)
+        cust = self._customer(s, user, p.get("customer_id"))
+        e = self._post(s, user, id=_uuid(p.get("id")), customer_id=cust.id, type="payment", amount_paise=-_paise(p.get("amount")),
+                       txn_date=_date(p.get("date")), reason=_text(p.get("reason"), "Note", 300), client_created_at=_dt(p.get("client_created_at")))
+        s.flush()
+        return {"entry": ledger_dict(e), "balance": self.balance(s, cust.id)}
+
+    OPS = {
+        "customer.create": "_op_customer_create", "customer.update": "_op_customer_update",
+        "collection.create": "_op_collection_create", "collection.void": "_op_collection_void",
+        "ledger.adjust": "_op_ledger_adjust", "ledger.payment": "_op_ledger_payment", "rates.save": "_op_rates_save",
+    }
+
+    # ---------- idempotent operation processing ----------
+    def apply_op(self, s: Session, user: User, op: dict) -> dict:
+        """Apply one device operation exactly once. Returns {op_id, status, duplicate, data|error}."""
+        dairy_id = _dairy_id(user)
+        try:
+            op_id = _uuid(op.get("op_id"), "op_id")
+        except DomainError as e:
+            return {"op_id": str(op.get("op_id")), "status": "rejected", "duplicate": False, "error": {"code": e.code, "message": e.message}}
+        prev = s.get(ProcessedOp, op_id)
+        if prev:
+            return self._replay(prev, user)
+        op_type, handler = op.get("type"), self.OPS.get(op.get("type") or "")
+        try:
+            if not handler:
+                raise DomainError("unknown_operation", "Unsupported operation", 422)
+            data = getattr(self, handler)(s, user, op.get("payload") or {})
+            s.add(ProcessedOp(op_id=op_id, dairy_id=dairy_id, user_id=user.id, type=op_type, status="applied", result=json.dumps(data)))
+            s.commit()
+            return {"op_id": op_id, "status": "applied", "duplicate": False, "data": data}
+        except DomainError as e:
+            s.rollback()
+            # A business rejection is final: remember it so retries get the same answer and nothing is half-applied.
+            s.add(ProcessedOp(op_id=op_id, dairy_id=dairy_id, user_id=user.id, type=str(op_type)[:40], status="rejected",
+                              error_code=e.code, error_message=e.message[:300]))
+            try:
+                s.commit()
+            except IntegrityError:
+                s.rollback()
+            log.warning("op %s (%s) rejected: %s", op_id, op_type, e.code)
+            return {"op_id": op_id, "status": "rejected", "duplicate": False, "error": {"code": e.code, "message": e.message}}
+        except IntegrityError:
+            s.rollback()
+            prev = s.get(ProcessedOp, op_id)
+            if prev:  # the same operation was committed concurrently
+                return self._replay(prev, user)
+            log.exception("op %s (%s) hit a constraint", op_id, op_type)
+            s.add(ProcessedOp(op_id=op_id, dairy_id=dairy_id, user_id=user.id, type=str(op_type)[:40], status="rejected",
+                              error_code="conflict", error_message="This record conflicts with existing data"))
+            s.commit()
+            return {"op_id": op_id, "status": "rejected", "duplicate": False,
+                    "error": {"code": "conflict", "message": "This record conflicts with existing data"}}
+
+    @staticmethod
+    def _replay(prev: ProcessedOp, user: User) -> dict:
+        if prev.user_id != user.id:
+            return {"op_id": prev.op_id, "status": "rejected", "duplicate": True,
+                    "error": {"code": "op_id_conflict", "message": "Operation ID already used"}}
+        if prev.status == "applied":
+            return {"op_id": prev.op_id, "status": "applied", "duplicate": True, "data": json.loads(prev.result)}
+        return {"op_id": prev.op_id, "status": "rejected", "duplicate": True,
+                "error": {"code": prev.error_code, "message": prev.error_message}}
+
+    # ---------- reads ----------
+    def balance(self, s: Session, customer_id: str) -> float:
+        return (s.scalar(select(func.coalesce(func.sum(LedgerEntry.amount_paise), 0)).where(LedgerEntry.customer_id == customer_id)) or 0) / 100
+
+    def balances(self, s: Session, dairy_id: int, customer_ids: list[str]) -> dict[str, float]:
+        if not customer_ids:
+            return {}
+        rows = s.execute(select(LedgerEntry.customer_id, func.sum(LedgerEntry.amount_paise))
+                         .where(LedgerEntry.dairy_id == dairy_id, LedgerEntry.customer_id.in_(customer_ids)).group_by(LedgerEntry.customer_id)).all()
+        return {cid: (total or 0) / 100 for cid, total in rows}
+
+    def list_customers(self, s: Session, user: User, q: str = "", active: bool | None = None, limit: int = 50, offset: int = 0) -> dict:
+        dairy_id = _dairy_id(user)
+        full = can(user.role, P_CUSTOMERS_MANAGE)
+        cond = [Customer.dairy_id == dairy_id]
+        if active is not None:
+            cond.append(Customer.active == active)
+        t = q.strip()
+        if t:
+            like = f"%{t.lower()}%"
+            match = [func.lower(Customer.name).like(like), func.lower(Customer.village).like(like)]
+            if full:
+                match.append(Customer.phone.like(f"%{t}%"))
+            if t.isdigit():
+                match.append(Customer.number == int(t))
+            cond.append(or_(*match))
+        total = s.scalar(select(func.count()).select_from(Customer).where(*cond))
+        rows = s.scalars(select(Customer).where(*cond).order_by(Customer.number).limit(limit).offset(offset)).all()
+        items = [customer_dict(c, full) for c in rows]
+        if can(user.role, P_BALANCES_VIEW):
+            bal = self.balances(s, dairy_id, [c.id for c in rows])
+            for it in items:
+                it["balance"] = bal.get(it["id"], 0.0)
+        return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+    def customer_ledger(self, s: Session, user: User, customer_id: str, limit: int = 100, offset: int = 0) -> dict:
+        _need(user, P_BALANCES_VIEW)
+        c = self._customer(s, user, customer_id)
+        rows = s.scalars(select(LedgerEntry).where(LedgerEntry.customer_id == c.id)
+                         .order_by(LedgerEntry.txn_date.desc(), LedgerEntry.created_at.desc()).limit(limit).offset(offset)).all()
+        return {"customer_id": c.id, "balance": self.balance(s, c.id), "items": [ledger_dict(e) for e in rows], "limit": limit, "offset": offset}
+
+    def list_collections(self, s: Session, user: User, start: date | None = None, end: date | None = None,
+                         customer_id: str | None = None, limit: int = 100, offset: int = 0) -> dict:
+        cond = [Collection.dairy_id == _dairy_id(user)]
+        if not can(user.role, P_COLLECTIONS_VIEW_ALL):
+            cond.append(Collection.created_by == user.id)  # Milk Collectors only see their own entries
+        if start:
+            cond.append(Collection.date >= start)
+        if end:
+            cond.append(Collection.date <= end)
+        if customer_id:
+            cond.append(Collection.customer_id == customer_id)
+        rows = s.scalars(select(Collection).where(*cond).order_by(Collection.date.desc(), Collection.created_at.desc()).limit(limit).offset(offset)).all()
+        return {"items": [collection_dict(c) for c in rows], "limit": limit, "offset": offset}
+
+    # ---------- sync pull ----------
+    def pull(self, s: Session, user: User, since: int = 0, limit: int = 500) -> dict:
+        """Changes after cursor `since`, scoped to what this role may see. Page until has_more is false."""
+        dairy_id = _dairy_id(user)
+        dairy = s.get(Dairy, dairy_id)
+        upper = dairy.rev
+        admin_money = can(user.role, P_BALANCES_VIEW)
+        full = can(user.role, P_CUSTOMERS_MANAGE)
+
+        def page(model, *extra):
+            return s.scalars(select(model).where(model.dairy_id == dairy_id, model.rev > since, model.rev <= upper, *extra)
+                             .order_by(model.rev).limit(limit)).all()
+
+        own = [] if can(user.role, P_COLLECTIONS_VIEW_ALL) else [Collection.created_by == user.id]
+        sets = {"customers": page(Customer), "collections": page(Collection, *own), "ledger": page(LedgerEntry) if admin_money else []}
+        full_pages = [rows[-1].rev for rows in sets.values() if len(rows) == limit]
+        cursor = min(full_pages) if full_pages else upper
+        sets = {k: [r for r in rows if r.rev <= cursor] for k, rows in sets.items()}
+        out = {
+            "cursor": cursor, "has_more": bool(full_pages), "dairy": dairy_dict(dairy),
+            "customers": [customer_dict(c, full) for c in sets["customers"]],
+            "collections": [collection_dict(c) for c in sets["collections"]],
+            "ledger": [ledger_dict(e) for e in sets["ledger"]],
+        }
+        rate = s.get(RateConfigRow, dairy_id)
+        if rate and since < rate.rev <= cursor:
+            out["rate_configs"] = self.rate_configs(s, dairy_id)
+        if admin_money:
+            touched = {e.customer_id for e in sets["ledger"]} | {c.id for c in sets["customers"]}
+            bal = self.balances(s, dairy_id, list(touched))
+            out["balances"] = [{"customer_id": cid, "balance": bal.get(cid, 0.0)} for cid in sorted(touched)]
+        return out

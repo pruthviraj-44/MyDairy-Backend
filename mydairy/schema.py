@@ -1,0 +1,237 @@
+"""Relational schema. Money is stored as integer paise; balances are derived from the ledger."""
+from __future__ import annotations
+
+import uuid
+from datetime import date, datetime, timezone
+
+from sqlalchemy import (
+    BigInteger, Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text,
+    UniqueConstraint, text,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+ROLE_ADMIN = "admin"
+ROLE_COLLECTOR = "milk_collector"
+SHIFTS = ("day", "night")
+MILK_TYPES = ("cow", "buffalo")
+FARMER_TYPES = ("cow", "buffalo", "both")
+
+
+def utcnow() -> datetime:
+    """Naive UTC (consistent across SQLite and PostgreSQL)."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def new_id() -> str:
+    return str(uuid.uuid4())
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Dairy(Base):
+    __tablename__ = "dairies"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(120))
+    logo_url: Mapped[str] = mapped_column(String(500), default="")
+    state: Mapped[str] = mapped_column(String(60))
+    district_code: Mapped[str] = mapped_column(String(10))
+    district_name: Mapped[str] = mapped_column(String(120))
+    taluka_code: Mapped[str] = mapped_column(String(10))
+    taluka_name: Mapped[str] = mapped_column(String(120))
+    village_code: Mapped[str] = mapped_column(String(10))
+    village_name: Mapped[str] = mapped_column(String(160))
+    village_name_mr: Mapped[str] = mapped_column(String(160), default="")
+    name_changed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    rev: Mapped[int] = mapped_column(BigInteger, default=0)  # per-dairy change counter used by sync
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    phone: Mapped[str] = mapped_column(String(13), unique=True)
+    name: Mapped[str] = mapped_column(String(120), default="")
+    role: Mapped[str] = mapped_column(String(20), default=ROLE_ADMIN)
+    dairy_id: Mapped[int | None] = mapped_column(ForeignKey("dairies.id"), nullable=True, index=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    language: Mapped[str] = mapped_column(String(5), default="en")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+    __table_args__ = (
+        CheckConstraint("role in ('admin','milk_collector')", name="ck_users_role"),
+        # Exactly one Admin per dairy, enforced by the database.
+        Index("uq_one_admin_per_dairy", "dairy_id", unique=True,
+              sqlite_where=text("role = 'admin'"), postgresql_where=text("role = 'admin'")),
+    )
+
+
+class OtpChallenge(Base):
+    __tablename__ = "otp_challenges"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    phone: Mapped[str] = mapped_column(String(13))
+    digest: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    used: Mapped[bool] = mapped_column(Boolean, default=False)
+    ip: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    __table_args__ = (Index("ix_otp_phone_created", "phone", "created_at"),)
+
+
+class RefreshSession(Base):
+    __tablename__ = "refresh_sessions"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    digest: Mapped[str] = mapped_column(String(64), unique=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class Customer(Base):
+    __tablename__ = "customers"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)  # generated on the device (offline-safe)
+    dairy_id: Mapped[int] = mapped_column(ForeignKey("dairies.id"))
+    number: Mapped[int] = mapped_column(Integer)  # customer number: user-assigned or next in sequence
+    name: Mapped[str] = mapped_column(String(120))
+    phone: Mapped[str] = mapped_column(String(15), default="")
+    village: Mapped[str] = mapped_column(String(160), default="")
+    address: Mapped[str] = mapped_column(Text, default="")
+    bank_account: Mapped[str] = mapped_column(String(40), default="")
+    ifsc: Mapped[str] = mapped_column(String(20), default="")
+    # Farmer type: which milk this farmer supplies. Pre-selects the milk type when collecting.
+    milk_type: Mapped[str] = mapped_column(String(10), default="cow", server_default="cow")
+    active: Mapped[bool] = mapped_column(Boolean, default=True)  # customers are deactivated, never deleted
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+    rev: Mapped[int] = mapped_column(BigInteger, default=0)
+    __table_args__ = (
+        UniqueConstraint("dairy_id", "number", name="uq_customer_number"),
+        CheckConstraint("number > 0", name="ck_customer_number_positive"),
+        CheckConstraint("milk_type in ('cow','buffalo','both')", name="ck_customer_milk_type"),
+        Index("ix_customers_dairy_rev", "dairy_id", "rev"),
+        Index("ix_customers_dairy_name", "dairy_id", "name"),
+    )
+
+
+class RateConfigRow(Base):
+    __tablename__ = "rate_configs"
+    dairy_id: Mapped[int] = mapped_column(ForeignKey("dairies.id"), primary_key=True)
+    config: Mapped[str] = mapped_column(Text)  # JSON of rate_engine.RateConfig
+    updated_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+    rev: Mapped[int] = mapped_column(BigInteger, default=0)
+
+
+class Collection(Base):
+    __tablename__ = "collections"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)  # device-generated
+    dairy_id: Mapped[int] = mapped_column(ForeignKey("dairies.id"))
+    customer_id: Mapped[str] = mapped_column(ForeignKey("customers.id"))
+    date: Mapped[date] = mapped_column(Date)
+    shift: Mapped[str] = mapped_column(String(5))
+    milk_type: Mapped[str] = mapped_column(String(10), default="cow", server_default="cow")
+    qty: Mapped[float] = mapped_column(Float)
+    fat: Mapped[float] = mapped_column(Float)
+    snf: Mapped[float] = mapped_column(Float)
+    rate_paise: Mapped[int] = mapped_column(Integer)
+    amount_paise: Mapped[int] = mapped_column(BigInteger)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))  # who recorded it (collection ownership)
+    client_created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    voided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # collections are voided, not erased
+    voided_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    rev: Mapped[int] = mapped_column(BigInteger, default=0)
+    __table_args__ = (
+        CheckConstraint("shift in ('day','night')", name="ck_collection_shift"),
+        CheckConstraint("milk_type in ('cow','buffalo')", name="ck_collection_milk_type"),
+        CheckConstraint("qty > 0", name="ck_collection_qty"),
+        CheckConstraint("amount_paise >= 0 and rate_paise >= 0", name="ck_collection_money"),
+        Index("ix_collections_dairy_rev", "dairy_id", "rev"),
+        Index("ix_collections_dairy_date", "dairy_id", "date", "shift"),
+        Index("ix_collections_customer_date", "customer_id", "date"),
+        Index("ix_collections_creator", "dairy_id", "created_by", "date"),
+    )
+
+
+class LedgerEntry(Base):
+    """Append-only customer ledger. Positive = dairy owes the farmer, negative = farmer owes the dairy."""
+    __tablename__ = "ledger_entries"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)  # transaction ID (device-generated for manual entries)
+    dairy_id: Mapped[int] = mapped_column(ForeignKey("dairies.id"))
+    customer_id: Mapped[str] = mapped_column(ForeignKey("customers.id"))
+    type: Mapped[str] = mapped_column(String(20))
+    amount_paise: Mapped[int] = mapped_column(BigInteger)  # signed
+    collection_id: Mapped[str | None] = mapped_column(ForeignKey("collections.id"), nullable=True)
+    reason: Mapped[str] = mapped_column(String(300), default="")
+    txn_date: Mapped[date] = mapped_column(Date)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    client_created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    rev: Mapped[int] = mapped_column(BigInteger, default=0)
+    __table_args__ = (
+        CheckConstraint(
+            "type in ('collection','collection_void','payment','adjustment_credit','adjustment_debit')", name="ck_ledger_type"),
+        CheckConstraint("amount_paise != 0 or type in ('collection','collection_void')", name="ck_ledger_nonzero"),
+        # A collection can be posted once and reversed once.
+        UniqueConstraint("collection_id", "type", name="uq_ledger_collection_type"),
+        Index("ix_ledger_dairy_rev", "dairy_id", "rev"),
+        Index("ix_ledger_customer", "customer_id", "txn_date"),
+    )
+
+
+class ProcessedOp(Base):
+    """Idempotency record: every device operation is applied at most once."""
+    __tablename__ = "processed_ops"
+    op_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    dairy_id: Mapped[int] = mapped_column(ForeignKey("dairies.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    type: Mapped[str] = mapped_column(String(40))
+    status: Mapped[str] = mapped_column(String(10))  # applied | rejected
+    error_code: Mapped[str] = mapped_column(String(60), default="")
+    error_message: Mapped[str] = mapped_column(String(300), default="")
+    result: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    __table_args__ = (CheckConstraint("status in ('applied','rejected')", name="ck_op_status"),)
+
+
+class Ad(Base):
+    """Private promotional slide managed by the company (no third-party ad network)."""
+    __tablename__ = "ads"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    title_en: Mapped[str] = mapped_column(String(120), default="")
+    title_mr: Mapped[str] = mapped_column(String(120), default="")
+    body_en: Mapped[str] = mapped_column(String(300), default="")
+    body_mr: Mapped[str] = mapped_column(String(300), default="")
+    image_url: Mapped[str] = mapped_column(String(500), default="")
+    cta_label_en: Mapped[str] = mapped_column(String(40), default="")
+    cta_label_mr: Mapped[str] = mapped_column(String(40), default="")
+    cta_url: Mapped[str] = mapped_column(String(500), default="")
+    sort: Mapped[int] = mapped_column(Integer, default=0)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    is_sample: Mapped[bool] = mapped_column(Boolean, default=False)
+    starts_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    ends_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    __table_args__ = (Index("ix_ads_active_sort", "active", "sort"),)
+
+
+class Notification(Base):
+    """Company message. dairy_id NULL = sent to every dairy."""
+    __tablename__ = "notifications"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    dairy_id: Mapped[int | None] = mapped_column(ForeignKey("dairies.id"), nullable=True, index=True)
+    category: Mapped[str] = mapped_column(String(20), default="announcement")
+    title_en: Mapped[str] = mapped_column(String(160))
+    title_mr: Mapped[str] = mapped_column(String(160), default="")
+    body_en: Mapped[str] = mapped_column(Text, default="")
+    body_mr: Mapped[str] = mapped_column(Text, default="")
+    is_sample: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    __table_args__ = (
+        CheckConstraint("category in ('announcement','update','subscription','alert')", name="ck_notification_category"),
+    )

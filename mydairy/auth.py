@@ -1,0 +1,146 @@
+"""Authentication: phone + OTP, short-lived access JWT, rotating refresh sessions.
+
+The OTP sender is an abstraction (`OtpSender`). The demo sender delivers nothing and the OTP is
+echoed back only while DEMO_MODE is on; swap in a real SMS sender without touching the app.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import logging
+import re
+import secrets
+from datetime import timedelta
+from typing import Protocol
+
+import jwt
+from sqlalchemy import func, select, update
+from sqlalchemy.orm import Session
+
+from .config import Settings
+from .errors import DomainError
+from .permissions import permissions_for
+from .schema import OtpChallenge, RefreshSession, User, utcnow
+
+log = logging.getLogger("mydairy.auth")
+INDIAN_MOBILE = re.compile(r"^(?:\+?91|0)?([6-9]\d{9})$")
+
+
+def normalize_phone(phone: str) -> str:
+    m = INDIAN_MOBILE.match(re.sub(r"[\s-]", "", phone or ""))
+    if not m:
+        raise DomainError("invalid_phone", "Enter a valid 10-digit Indian mobile number", 422)
+    return "+91" + m.group(1)
+
+
+class OtpSender(Protocol):
+    def send(self, phone: str, otp: str) -> None: ...
+
+
+class DemoOtpSender:
+    """Development only: no SMS leaves the server."""
+
+    def send(self, phone: str, otp: str) -> None:
+        log.info("Demo OTP issued for ******%s (not sent by SMS)", phone[-4:])
+
+
+class AuthService:
+    def __init__(self, settings: Settings, sender: OtpSender):
+        self.cfg, self.sender = settings, sender
+
+    def _digest(self, value: str) -> str:
+        return hmac.new(self.cfg.otp_hmac_secret.encode(), value.encode(), hashlib.sha256).hexdigest()
+
+    # ---- OTP ----
+    def request_otp(self, s: Session, phone: str, ip: str = "") -> dict:
+        phone = normalize_phone(phone)
+        cutoff = utcnow() - timedelta(minutes=15)
+        recent = s.scalar(select(func.count()).select_from(OtpChallenge).where(OtpChallenge.phone == phone, OtpChallenge.created_at >= cutoff))
+        if recent >= self.cfg.otp_max_requests:
+            raise DomainError("otp_rate_limited", "Too many OTP requests. Try again in a few minutes.", 429)
+        otp = f"{secrets.randbelow(1_000_000):06d}"
+        ch = OtpChallenge(phone=phone, digest=self._digest(otp), ip=ip[:64],
+                          expires_at=utcnow() + timedelta(seconds=self.cfg.otp_ttl_seconds))
+        s.add(ch)
+        s.commit()
+        self.sender.send(phone, otp)
+        out = {"challenge_id": ch.id, "expires_in": self.cfg.otp_ttl_seconds, "demo": self.cfg.demo_mode}
+        if self.cfg.demo_mode:
+            out["demo_otp"] = otp
+        return out
+
+    def verify_otp(self, s: Session, challenge_id: str, otp: str) -> dict:
+        bad = DomainError("otp_invalid", "Incorrect or expired OTP", 400)
+        ch = s.get(OtpChallenge, challenge_id)
+        if not ch or ch.used or ch.expires_at < utcnow() or ch.attempts >= self.cfg.otp_max_attempts:
+            raise bad
+        ch.attempts += 1
+        if not hmac.compare_digest(ch.digest, self._digest(otp or "")):
+            s.commit()
+            raise bad
+        ch.used = True
+        user = s.scalar(select(User).where(User.phone == ch.phone))
+        if user and not user.active:
+            s.commit()
+            raise DomainError("account_disabled", "This account has been disabled", 403)
+        if not user:
+            # This is the Admin app: a new number starts as the (future) Admin of a dairy created during setup.
+            user = User(phone=ch.phone)
+            s.add(user)
+            s.flush()
+        return self._issue(s, user)
+
+    # ---- sessions ----
+    def _issue(self, s: Session, user: User) -> dict:
+        now = utcnow()
+        access = jwt.encode(
+            {"sub": str(user.id), "role": user.role, "type": "access", "iat": now, "exp": now + timedelta(minutes=self.cfg.access_minutes),
+             "jti": secrets.token_hex(8)},
+            self.cfg.jwt_secret, algorithm="HS256")
+        refresh = secrets.token_urlsafe(48)
+        s.add(RefreshSession(user_id=user.id, digest=self._digest(refresh), expires_at=now + timedelta(days=self.cfg.refresh_days)))
+        s.commit()
+        return {"access_token": access, "refresh_token": refresh, "token_type": "bearer",
+                "expires_in": self.cfg.access_minutes * 60, "user": user_dict(user)}
+
+    def refresh(self, s: Session, refresh_token: str) -> dict:
+        bad = DomainError("session_expired", "Session expired. Please sign in again.", 401)
+        row = s.scalar(select(RefreshSession).where(RefreshSession.digest == self._digest(refresh_token or "")))
+        if not row or row.expires_at < utcnow():
+            raise bad
+        if row.revoked:
+            # Reuse of a rotated token: treat as theft and end every session of this user.
+            s.execute(update(RefreshSession).where(RefreshSession.user_id == row.user_id).values(revoked=True))
+            s.commit()
+            raise bad
+        user = s.get(User, row.user_id)
+        if not user or not user.active:
+            raise bad
+        row.revoked = True
+        return self._issue(s, user)
+
+    def logout(self, s: Session, refresh_token: str) -> None:
+        s.execute(update(RefreshSession).where(RefreshSession.digest == self._digest(refresh_token or "")).values(revoked=True))
+        s.commit()
+
+    def logout_all(self, s: Session, user: User) -> None:
+        s.execute(update(RefreshSession).where(RefreshSession.user_id == user.id).values(revoked=True))
+        s.commit()
+
+    def user_from_access(self, s: Session, token: str) -> User:
+        bad = DomainError("unauthorized", "Please sign in again", 401)
+        try:
+            p = jwt.decode(token, self.cfg.jwt_secret, algorithms=["HS256"])
+            if p.get("type") != "access":
+                raise bad
+            user = s.get(User, int(p["sub"]))
+        except (jwt.InvalidTokenError, KeyError, ValueError):
+            raise bad
+        if not user or not user.active:
+            raise bad
+        return user
+
+
+def user_dict(u: User) -> dict:
+    return {"id": u.id, "phone": u.phone, "name": u.name, "role": u.role, "dairy_id": u.dairy_id, "language": u.language,
+            "setup_complete": u.dairy_id is not None, "permissions": sorted(permissions_for(u.role))}
