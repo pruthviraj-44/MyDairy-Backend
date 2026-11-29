@@ -5,7 +5,7 @@ import logging
 from datetime import date
 from typing import Any
 
-from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -200,7 +200,8 @@ def create_app(settings: Settings | None = None, migrate: bool = True, otp_sende
 
     # ---- company content: private ads + notifications ----
     @r.get("/content")
-    def get_content(since_id: int = Query(0, ge=0), user: User = Depends(current_user), s: Session = Depends(db)):
+    def get_content(response: Response, since_id: int = Query(0, ge=0), user: User = Depends(current_user), s: Session = Depends(db)):
+        response.headers["Cache-Control"] = "no-store"  # ad changes must show on the next refresh
         return content.content_for(s, user, since_id)
 
     def company(x_company_token: str = Header(default="")) -> None:
@@ -208,6 +209,10 @@ def create_app(settings: Settings | None = None, migrate: bool = True, otp_sende
         import hmac
         if not cfg.company_token or not hmac.compare_digest(x_company_token, cfg.company_token):
             raise DomainError("forbidden", "Company access only", 403)
+
+    @r.get("/company/ads", dependencies=[Depends(company)])
+    def list_ads(s: Session = Depends(db)):
+        return content.list_ads(s)
 
     @r.post("/company/ads", dependencies=[Depends(company)])
     def create_ad(body: dict[str, Any], s: Session = Depends(db)):

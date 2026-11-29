@@ -1,6 +1,8 @@
 """Company-managed content: private ad slides and notifications (stored on the server, cached by the app)."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
@@ -8,6 +10,7 @@ from .errors import DomainError
 from .schema import Ad, Notification, User, utcnow
 
 AD_FIELDS = ("title_en", "title_mr", "body_en", "body_mr", "image_url", "cta_label_en", "cta_label_mr", "cta_url", "sort", "active")
+AD_DATES = ("starts_at", "ends_at")
 NOTE_FIELDS = ("dairy_id", "category", "title_en", "title_mr", "body_en", "body_mr")
 CATEGORIES = ("announcement", "update", "subscription", "alert")
 
@@ -18,6 +21,26 @@ def _iso(d):
 
 def ad_dict(a: Ad) -> dict:
     return {**{f: getattr(a, f) for f in AD_FIELDS}, "id": a.id, "is_sample": a.is_sample}
+
+
+def ad_admin_dict(a: Ad) -> dict:
+    return {**ad_dict(a), **{f: _iso(getattr(a, f)) for f in AD_DATES}}
+
+
+def _utc(value, field: str) -> datetime | None:
+    """Parses an ISO date-time to the naive UTC the database stores. No offset means UTC; null clears the date."""
+    if value is None or value == "":
+        return None
+    try:
+        d = datetime.fromisoformat(value)
+        return d.astimezone(timezone.utc).replace(tzinfo=None) if d.tzinfo else d
+    except (TypeError, ValueError, OverflowError):
+        raise DomainError("invalid_date", f"{field} must be an ISO date-time", 422) from None
+
+
+def list_ads(s: Session) -> dict:
+    """Every ad, including inactive and scheduled ones (company back office)."""
+    return {"items": [ad_admin_dict(a) for a in s.scalars(select(Ad).order_by(Ad.sort, Ad.id))]}
 
 
 def note_dict(n: Notification) -> dict:
@@ -43,11 +66,14 @@ def save_ad(s: Session, data: dict, ad_id: int | None = None) -> dict:
     for f in AD_FIELDS:
         if f in data:
             setattr(ad, f, data[f])
+    for f in AD_DATES:
+        if f in data:
+            setattr(ad, f, _utc(data[f], f))
     if not (ad.title_en or ad.image_url):
         raise DomainError("required", "An ad needs a title or an image", 422)
     s.add(ad)
     s.commit()
-    return ad_dict(ad)
+    return ad_admin_dict(ad)
 
 
 def create_notification(s: Session, data: dict) -> dict:
