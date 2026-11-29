@@ -8,6 +8,7 @@ from alembic.config import Config
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import NullPool
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 
@@ -27,7 +28,9 @@ def make_engine(url: str) -> Engine:
             cur.close()
 
         return engine
-    return create_engine(url, pool_pre_ping=True)
+
+    connect_args = {"prepare_threshold": None} if "+psycopg" in url else {}
+    return create_engine(url, poolclass=NullPool, connect_args=connect_args)
 
 
 def make_session_factory(engine: Engine) -> sessionmaker:
