@@ -424,14 +424,15 @@ class DairyService:
 
     # ---------- reads ----------
     def balance(self, s: Session, customer_id: str) -> float:
-        return (s.scalar(select(func.coalesce(func.sum(LedgerEntry.amount_paise), 0)).where(LedgerEntry.customer_id == customer_id)) or 0) / 100
+        total_paise = s.scalar(select(func.coalesce(func.sum(LedgerEntry.amount_paise), 0)).where(LedgerEntry.customer_id == customer_id))
+        return int(total_paise or 0) / 100
 
     def balances(self, s: Session, dairy_id: int, customer_ids: list[str]) -> dict[str, float]:
         if not customer_ids:
             return {}
         rows = s.execute(select(LedgerEntry.customer_id, func.sum(LedgerEntry.amount_paise))
                          .where(LedgerEntry.dairy_id == dairy_id, LedgerEntry.customer_id.in_(customer_ids)).group_by(LedgerEntry.customer_id)).all()
-        return {cid: (total or 0) / 100 for cid, total in rows}
+        return {cid: int(total or 0) / 100 for cid, total in rows}
 
     def list_customers(self, s: Session, user: User, q: str = "", active: bool | None = None, limit: int = 50, offset: int = 0) -> dict:
         dairy_id = _dairy_id(user)
