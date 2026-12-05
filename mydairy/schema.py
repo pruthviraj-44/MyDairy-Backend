@@ -19,8 +19,8 @@ FARMER_TYPES = ("cow", "buffalo", "both")
 # What a manual ledger entry is for ('' = plain payment / adjustment). Kept apart from `type` so older apps keep working.
 LEDGER_KINDS = ("", "advance", "receive", "feed", "bill")
 PAY_METHODS = ("", "cash", "upi", "bank")
-FEED_CATEGORIES = ("cow", "buffalo", "mineral")
-FEED_UNITS = ("bag", "kg")
+FEED_CATEGORIES = ("feed", "mineral")  # cattle feed (dan, cake, ...) or mineral mix / supplements
+FEED_UNITS = ("bag", "kg", "litre", "pack")
 FEED_SETTLEMENTS = ("bill", "cash")  # cut from the farmer's balance, or paid in cash on the spot
 
 
@@ -211,8 +211,8 @@ class FeedProduct(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
     rev: Mapped[int] = mapped_column(BigInteger, default=0)
     __table_args__ = (
-        CheckConstraint("category in ('cow','buffalo','mineral')", name="ck_feed_product_category"),
-        CheckConstraint("unit in ('bag','kg')", name="ck_feed_product_unit"),
+        CheckConstraint("category in ('feed','mineral')", name="ck_feed_product_category"),
+        CheckConstraint("unit in ('bag','kg','litre','pack')", name="ck_feed_product_unit"),
         CheckConstraint("price_paise >= 0", name="ck_feed_product_price"),
         Index("ix_feed_products_dairy_rev", "dairy_id", "rev"),
     )

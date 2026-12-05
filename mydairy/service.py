@@ -155,6 +155,12 @@ def bill_dict(b: Bill) -> dict:
             "created_at": _iso(b.created_at), "rev": b.rev}
 
 
+def _category(v) -> str | None:
+    """Feed type. 'cow'/'buffalo' come from older app versions: both are plain cattle feed now."""
+    c = "feed" if v in ("cow", "buffalo") else v
+    return c if c in FEED_CATEGORIES else None
+
+
 def _method(v) -> str:
     m = "" if v is None else str(v)
     if m not in PAY_METHODS:
@@ -427,10 +433,11 @@ class DairyService:
         f = s.get(FeedProduct, fid)
         if f and f.dairy_id != user.dairy_id:
             raise DomainError("duplicate_id", "This feed already exists", 409)
-        if p.get("category") not in FEED_CATEGORIES:
-            raise DomainError("invalid_category", "Feed type must be cow, buffalo or mineral", 422)
+        category = _category(p.get("category"))
+        if not category:
+            raise DomainError("invalid_category", "Feed type must be feed or mineral", 422)
         if (p.get("unit") or "bag") not in FEED_UNITS:
-            raise DomainError("invalid_unit", "Unit must be bag or kg", 422)
+            raise DomainError("invalid_unit", "Unit must be bag, kg, litre or pack", 422)
         price = round(_num(p.get("price", 0), "Price") * 100)
         if price < 0 or price > MAX_AMOUNT_PAISE:
             raise DomainError("invalid_amount", "Enter a valid price", 422)
@@ -438,7 +445,7 @@ class DairyService:
             f = FeedProduct(id=fid, dairy_id=user.dairy_id)
             s.add(f)
         f.name = _text(p.get("name"), "Feed name", 120, required=True)
-        f.category, f.unit, f.price_paise = p["category"], p.get("unit") or "bag", price
+        f.category, f.unit, f.price_paise = category, p.get("unit") or "bag", price
         f.active = bool(p.get("active", True))
         f.rev = _next_rev(s, user.dairy_id)
         return {"product": feed_product_dict(f)}
@@ -455,7 +462,7 @@ class DairyService:
             product = s.get(FeedProduct, _uuid(p.get("product_id"), "product_id"))
             if not product or product.dairy_id != user.dairy_id:
                 raise DomainError("feed_not_found", "Feed not found", 404)
-        category = p.get("category") or (product.category if product else None)
+        category = _category(p.get("category") or (product.category if product else None))
         unit = p.get("unit") or (product.unit if product else "bag")
         if category not in FEED_CATEGORIES or unit not in FEED_UNITS:
             raise DomainError("invalid_category", "Select a valid feed", 422)
