@@ -21,7 +21,8 @@ from .permissions import (
 )
 from .rate_engine import RateConfig, RateEngine
 from .schema import (
-    FARMER_TYPES, MILK_TYPES, RECEIPT_CHANNELS, ROLE_ADMIN, SHIFTS, Collection, Customer, Dairy, LedgerEntry, ProcessedOp, RateConfigRow, User, new_id, utcnow,
+    FARMER_TYPES, FEED_CATEGORIES, FEED_SETTLEMENTS, FEED_UNITS, MILK_TYPES, PAY_METHODS, RECEIPT_CHANNELS, ROLE_ADMIN, SHIFTS,
+    Bill, Collection, Customer, Dairy, FeedIssue, FeedProduct, LedgerEntry, ProcessedOp, RateConfigRow, User, new_id, utcnow,
 )
 
 log = logging.getLogger("mydairy.service")
@@ -134,7 +135,31 @@ def collection_dict(c: Collection) -> dict:
 def ledger_dict(e: LedgerEntry) -> dict:
     return {"id": e.id, "customer_id": e.customer_id, "type": e.type, "amount": e.amount_paise / 100,
             "collection_id": e.collection_id, "reason": e.reason, "date": e.txn_date.isoformat(),
+            "kind": e.kind or "", "method": e.method or "", "ref_id": e.ref_id,
             "created_by": e.created_by, "created_at": _iso(e.created_at), "rev": e.rev}
+
+
+def feed_product_dict(f: FeedProduct) -> dict:
+    return {"id": f.id, "name": f.name, "category": f.category, "unit": f.unit, "price": f.price_paise / 100,
+            "active": f.active, "rev": f.rev}
+
+
+def feed_issue_dict(f: FeedIssue) -> dict:
+    return {"id": f.id, "customer_id": f.customer_id, "product_id": f.product_id, "product_name": f.product_name,
+            "category": f.category, "unit": f.unit, "qty": f.qty, "amount": f.amount_paise / 100, "settlement": f.settlement,
+            "method": f.method or "", "date": f.txn_date.isoformat(), "created_at": _iso(f.created_at), "rev": f.rev}
+
+
+def bill_dict(b: Bill) -> dict:
+    return {"id": b.id, "customer_id": b.customer_id, "start": b.start_date.isoformat(), "end": b.end_date.isoformat(),
+            "created_at": _iso(b.created_at), "rev": b.rev}
+
+
+def _method(v) -> str:
+    m = "" if v is None else str(v)
+    if m not in PAY_METHODS:
+        raise DomainError("invalid_method", "Payment method must be cash, upi or bank", 422)
+    return m
 
 
 class DairyService:
@@ -283,10 +308,12 @@ class DairyService:
 
     # ---------- collections ----------
     def _post(self, s: Session, user: User, *, id: str, customer_id: str, type: str, amount_paise: int, txn_date: date,
-              reason: str = "", collection_id: str | None = None, client_created_at=None) -> LedgerEntry:
+              reason: str = "", collection_id: str | None = None, client_created_at=None,
+              kind: str = "", method: str = "", ref_id: str | None = None) -> LedgerEntry:
         e = LedgerEntry(id=id, dairy_id=user.dairy_id, customer_id=customer_id, type=type, amount_paise=amount_paise,
                         txn_date=txn_date, reason=reason, collection_id=collection_id, created_by=user.id,
-                        client_created_at=client_created_at, rev=_next_rev(s, user.dairy_id))
+                        client_created_at=client_created_at, kind=kind, method=method, ref_id=ref_id,
+                        rev=_next_rev(s, user.dairy_id))
         s.add(e)
         return e
 
@@ -361,28 +388,129 @@ class DairyService:
         direction = p.get("direction")
         if direction not in ("credit", "debit"):
             raise DomainError("invalid_direction", "Direction must be credit or debit", 422)
+        kind = p.get("kind") or ""
+        if kind not in ("", "receive") or (kind == "receive" and direction != "credit"):
+            raise DomainError("invalid_kind", "This kind of entry is not allowed here", 422)
         amt = _paise(p.get("amount"))
         cust = self._customer(s, user, p.get("customer_id"))
         e = self._post(s, user, id=_uuid(p.get("id")), customer_id=cust.id, type=f"adjustment_{direction}",
                        amount_paise=amt if direction == "credit" else -amt, txn_date=_date(p.get("date")),
-                       reason=_text(p.get("reason"), "Reason", 300, required=True), client_created_at=_dt(p.get("client_created_at")))
+                       reason=_text(p.get("reason"), "Reason", 300, required=True), client_created_at=_dt(p.get("client_created_at")),
+                       kind=kind, method=_method(p.get("method")))
         s.flush()
         return {"entry": ledger_dict(e), "balance": self.balance(s, cust.id)}
 
     def _op_ledger_payment(self, s: Session, user: User, p: dict) -> dict:
-        """Money paid by the dairy to the farmer (reduces what the dairy owes)."""
+        """Money paid by the dairy to the farmer (reduces what the dairy owes): a payment, an advance, or a bill payment."""
         _need(user, P_BALANCES_MODIFY)
         cust = self._customer(s, user, p.get("customer_id"))
+        kind = p.get("kind") or ""
+        if kind not in ("", "advance", "bill"):
+            raise DomainError("invalid_kind", "This kind of payment is not allowed", 422)
+        ref_id = None
+        if kind == "bill":
+            bill = s.get(Bill, _uuid(p.get("bill_id"), "bill_id"))
+            if not bill or bill.dairy_id != user.dairy_id or bill.customer_id != cust.id:
+                raise DomainError("bill_not_found", "Bill not found", 404)
+            ref_id = bill.id
         e = self._post(s, user, id=_uuid(p.get("id")), customer_id=cust.id, type="payment", amount_paise=-_paise(p.get("amount")),
-                       txn_date=_date(p.get("date")), reason=_text(p.get("reason"), "Note", 300), client_created_at=_dt(p.get("client_created_at")))
+                       txn_date=_date(p.get("date")), reason=_text(p.get("reason"), "Note", 300), client_created_at=_dt(p.get("client_created_at")),
+                       kind=kind, method=_method(p.get("method")), ref_id=ref_id)
         s.flush()
         return {"entry": ledger_dict(e), "balance": self.balance(s, cust.id)}
+
+    # ---------- cattle feed (Admin only) ----------
+    def _op_feed_product_save(self, s: Session, user: User, p: dict) -> dict:
+        """Create or edit a feed product (same id = edit)."""
+        _need(user, P_BALANCES_MODIFY)
+        fid = _uuid(p.get("id"))
+        f = s.get(FeedProduct, fid)
+        if f and f.dairy_id != user.dairy_id:
+            raise DomainError("duplicate_id", "This feed already exists", 409)
+        if p.get("category") not in FEED_CATEGORIES:
+            raise DomainError("invalid_category", "Feed type must be cow, buffalo or mineral", 422)
+        if (p.get("unit") or "bag") not in FEED_UNITS:
+            raise DomainError("invalid_unit", "Unit must be bag or kg", 422)
+        price = round(_num(p.get("price", 0), "Price") * 100)
+        if price < 0 or price > MAX_AMOUNT_PAISE:
+            raise DomainError("invalid_amount", "Enter a valid price", 422)
+        if not f:
+            f = FeedProduct(id=fid, dairy_id=user.dairy_id)
+            s.add(f)
+        f.name = _text(p.get("name"), "Feed name", 120, required=True)
+        f.category, f.unit, f.price_paise = p["category"], p.get("unit") or "bag", price
+        f.active = bool(p.get("active", True))
+        f.rev = _next_rev(s, user.dairy_id)
+        return {"product": feed_product_dict(f)}
+
+    def _op_feed_issue(self, s: Session, user: User, p: dict) -> dict:
+        """Feed given to a farmer. Cut in bill: also deducts the amount from their balance (ledger id from the device)."""
+        _need(user, P_BALANCES_MODIFY)
+        iid = _uuid(p.get("id"))
+        if s.get(FeedIssue, iid):
+            raise DomainError("duplicate_id", "This feed entry already exists", 409)
+        cust = self._customer(s, user, p.get("customer_id"))
+        product = None
+        if p.get("product_id"):
+            product = s.get(FeedProduct, _uuid(p.get("product_id"), "product_id"))
+            if not product or product.dairy_id != user.dairy_id:
+                raise DomainError("feed_not_found", "Feed not found", 404)
+        category = p.get("category") or (product.category if product else None)
+        unit = p.get("unit") or (product.unit if product else "bag")
+        if category not in FEED_CATEGORIES or unit not in FEED_UNITS:
+            raise DomainError("invalid_category", "Select a valid feed", 422)
+        qty = _num(p.get("qty"), "Quantity")
+        if not (0 < qty <= MAX_QTY):
+            raise DomainError("invalid_qty", "Enter a valid quantity", 422)
+        settlement = p.get("settlement")
+        if settlement not in FEED_SETTLEMENTS:
+            raise DomainError("invalid_settlement", "Choose cut in bill or cash paid", 422)
+        amount = _paise(p.get("amount"))
+        when, day = _dt(p.get("client_created_at")), _date(p.get("date"))
+        name = _text(p.get("product_name") or (product.name if product else ""), "Feed name", 120, required=True)
+        f = FeedIssue(id=iid, dairy_id=user.dairy_id, customer_id=cust.id, product_id=product.id if product else None, product_name=name,
+                      category=category, unit=unit, qty=round(qty, 2), amount_paise=amount, settlement=settlement,
+                      method=_method(p.get("method")) if settlement == "cash" else "", txn_date=day, created_by=user.id,
+                      client_created_at=when, rev=_next_rev(s, user.dairy_id))
+        s.add(f)
+        s.flush()
+        out = {"issue": feed_issue_dict(f)}
+        if settlement == "bill":
+            e = self._post(s, user, id=_uuid(p.get("ledger_id"), "ledger_id"), customer_id=cust.id, type="adjustment_debit",
+                           amount_paise=-amount, txn_date=day, reason=name, client_created_at=when, kind="feed", ref_id=f.id)
+            s.flush()
+            out.update(entry=ledger_dict(e), balance=self.balance(s, cust.id))
+        return out
+
+    # ---------- bills (Admin only) ----------
+    def _op_bill_create(self, s: Session, user: User, p: dict) -> dict:
+        """Saves a farmer's bill for a period. The same farmer and period can be billed once."""
+        _need(user, P_BALANCES_MODIFY)
+        bid = _uuid(p.get("id"))
+        if s.get(Bill, bid):
+            raise DomainError("duplicate_id", "This bill already exists", 409)
+        cust = self._customer(s, user, p.get("customer_id"))
+        try:  # a cycle's end may still be ahead (e.g. 1–10 Dec billed on the 5th)
+            start, end = date.fromisoformat(str(p.get("start"))), date.fromisoformat(str(p.get("end")))
+        except ValueError:
+            raise DomainError("invalid_date", "Bill dates must be YYYY-MM-DD", 422)
+        if start > utcnow().date() + timedelta(days=1) or (end - start).days > 92:
+            raise DomainError("invalid_period", "Choose a bill period that has started and is at most 3 months", 422)
+        if end < start:
+            raise DomainError("invalid_period", "The bill period ends before it starts", 422)
+        if s.scalar(select(Bill.id).where(Bill.customer_id == cust.id, Bill.start_date == start, Bill.end_date == end)):
+            raise DomainError("bill_exists", "A bill for this farmer and period already exists", 409)
+        b = Bill(id=bid, dairy_id=user.dairy_id, customer_id=cust.id, start_date=start, end_date=end, created_by=user.id,
+                 rev=_next_rev(s, user.dairy_id))
+        s.add(b)
+        return {"bill": bill_dict(b)}
 
     OPS = {
         "customer.create": "_op_customer_create", "customer.update": "_op_customer_update",
         "collection.create": "_op_collection_create", "collection.void": "_op_collection_void",
         "collection.receipt": "_op_collection_receipt",
         "ledger.adjust": "_op_ledger_adjust", "ledger.payment": "_op_ledger_payment", "rates.save": "_op_rates_save",
+        "feed.product.save": "_op_feed_product_save", "feed.issue": "_op_feed_issue", "bill.create": "_op_bill_create",
     }
 
     # ---------- idempotent operation processing ----------
@@ -508,7 +636,9 @@ class DairyService:
                              .order_by(model.rev).limit(limit)).all()
 
         own = [] if can(user.role, P_COLLECTIONS_VIEW_ALL) else [Collection.created_by == user.id]
-        sets = {"customers": page(Customer), "collections": page(Collection, *own), "ledger": page(LedgerEntry) if admin_money else []}
+        sets = {"customers": page(Customer), "collections": page(Collection, *own), "ledger": page(LedgerEntry) if admin_money else [],
+                "feed_products": page(FeedProduct) if admin_money else [], "feed_issues": page(FeedIssue) if admin_money else [],
+                "bills": page(Bill) if admin_money else []}
         full_pages = [rows[-1].rev for rows in sets.values() if len(rows) == limit]
         cursor = min(full_pages) if full_pages else upper
         sets = {k: [r for r in rows if r.rev <= cursor] for k, rows in sets.items()}
@@ -517,6 +647,9 @@ class DairyService:
             "customers": [customer_dict(c, full) for c in sets["customers"]],
             "collections": [collection_dict(c) for c in sets["collections"]],
             "ledger": [ledger_dict(e) for e in sets["ledger"]],
+            "feed_products": [feed_product_dict(f) for f in sets["feed_products"]],
+            "feed_issues": [feed_issue_dict(f) for f in sets["feed_issues"]],
+            "bills": [bill_dict(b) for b in sets["bills"]],
         }
         rate = s.get(RateConfigRow, dairy_id)
         if rate and since < rate.rev <= cursor:

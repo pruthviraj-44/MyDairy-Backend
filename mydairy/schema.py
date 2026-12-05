@@ -16,6 +16,12 @@ SHIFTS = ("day", "night")
 MILK_TYPES = ("cow", "buffalo")
 RECEIPT_CHANNELS = ("whatsapp", "sms")
 FARMER_TYPES = ("cow", "buffalo", "both")
+# What a manual ledger entry is for ('' = plain payment / adjustment). Kept apart from `type` so older apps keep working.
+LEDGER_KINDS = ("", "advance", "receive", "feed", "bill")
+PAY_METHODS = ("", "cash", "upi", "bank")
+FEED_CATEGORIES = ("cow", "buffalo", "mineral")
+FEED_UNITS = ("bag", "kg")
+FEED_SETTLEMENTS = ("bill", "cash")  # cut from the farmer's balance, or paid in cash on the spot
 
 
 def utcnow() -> datetime:
@@ -176,6 +182,9 @@ class LedgerEntry(Base):
     created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
     client_created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    kind: Mapped[str] = mapped_column(String(10), default="", server_default="")
+    method: Mapped[str] = mapped_column(String(10), default="", server_default="")
+    ref_id: Mapped[str | None] = mapped_column(String(36), nullable=True)  # feed issue or bill this entry belongs to
     rev: Mapped[int] = mapped_column(BigInteger, default=0)
     __table_args__ = (
         CheckConstraint(
@@ -185,6 +194,73 @@ class LedgerEntry(Base):
         UniqueConstraint("collection_id", "type", name="uq_ledger_collection_type"),
         Index("ix_ledger_dairy_rev", "dairy_id", "rev"),
         Index("ix_ledger_customer", "customer_id", "txn_date"),
+    )
+
+
+class FeedProduct(Base):
+    """Cattle feed the dairy sells to farmers (set up once, picked when feed is issued)."""
+    __tablename__ = "feed_products"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)  # device-generated
+    dairy_id: Mapped[int] = mapped_column(ForeignKey("dairies.id"))
+    name: Mapped[str] = mapped_column(String(120))
+    category: Mapped[str] = mapped_column(String(10))
+    unit: Mapped[str] = mapped_column(String(10), default="bag")
+    price_paise: Mapped[int] = mapped_column(BigInteger, default=0)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+    rev: Mapped[int] = mapped_column(BigInteger, default=0)
+    __table_args__ = (
+        CheckConstraint("category in ('cow','buffalo','mineral')", name="ck_feed_product_category"),
+        CheckConstraint("unit in ('bag','kg')", name="ck_feed_product_unit"),
+        CheckConstraint("price_paise >= 0", name="ck_feed_product_price"),
+        Index("ix_feed_products_dairy_rev", "dairy_id", "rev"),
+    )
+
+
+class FeedIssue(Base):
+    """Feed given to a farmer. 'bill' = deducted from their balance (a ledger entry), 'cash' = paid on the spot."""
+    __tablename__ = "feed_issues"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)  # device-generated
+    dairy_id: Mapped[int] = mapped_column(ForeignKey("dairies.id"))
+    customer_id: Mapped[str] = mapped_column(ForeignKey("customers.id"))
+    product_id: Mapped[str | None] = mapped_column(ForeignKey("feed_products.id"), nullable=True)
+    product_name: Mapped[str] = mapped_column(String(120))  # as it was when issued
+    category: Mapped[str] = mapped_column(String(10))
+    unit: Mapped[str] = mapped_column(String(10))
+    qty: Mapped[float] = mapped_column(Float)
+    amount_paise: Mapped[int] = mapped_column(BigInteger)
+    settlement: Mapped[str] = mapped_column(String(10))
+    method: Mapped[str] = mapped_column(String(10), default="")
+    txn_date: Mapped[date] = mapped_column(Date)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    client_created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    rev: Mapped[int] = mapped_column(BigInteger, default=0)
+    __table_args__ = (
+        CheckConstraint("qty > 0", name="ck_feed_issue_qty"),
+        CheckConstraint("amount_paise > 0", name="ck_feed_issue_amount"),
+        CheckConstraint("settlement in ('bill','cash')", name="ck_feed_issue_settlement"),
+        Index("ix_feed_issues_dairy_rev", "dairy_id", "rev"),
+        Index("ix_feed_issues_customer", "customer_id", "txn_date"),
+    )
+
+
+class Bill(Base):
+    """A farmer's bill for one period. Amounts are worked out from the ledger; payments link to it by ref_id."""
+    __tablename__ = "bills"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)  # device-generated
+    dairy_id: Mapped[int] = mapped_column(ForeignKey("dairies.id"))
+    customer_id: Mapped[str] = mapped_column(ForeignKey("customers.id"))
+    start_date: Mapped[date] = mapped_column(Date)
+    end_date: Mapped[date] = mapped_column(Date)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    rev: Mapped[int] = mapped_column(BigInteger, default=0)
+    __table_args__ = (
+        UniqueConstraint("customer_id", "start_date", "end_date", name="uq_bill_customer_period"),
+        CheckConstraint("end_date >= start_date", name="ck_bill_period"),
+        Index("ix_bills_dairy_rev", "dairy_id", "rev"),
     )
 
 
