@@ -21,7 +21,7 @@ from .permissions import (
 )
 from .rate_engine import RateConfig, RateEngine
 from .schema import (
-    FARMER_TYPES, MILK_TYPES, ROLE_ADMIN, SHIFTS, Collection, Customer, Dairy, LedgerEntry, ProcessedOp, RateConfigRow, User, new_id, utcnow,
+    FARMER_TYPES, MILK_TYPES, RECEIPT_CHANNELS, ROLE_ADMIN, SHIFTS, Collection, Customer, Dairy, LedgerEntry, ProcessedOp, RateConfigRow, User, new_id, utcnow,
 )
 
 log = logging.getLogger("mydairy.service")
@@ -127,7 +127,8 @@ def customer_dict(c: Customer, full: bool) -> dict:
 def collection_dict(c: Collection) -> dict:
     return {"id": c.id, "customer_id": c.customer_id, "date": c.date.isoformat(), "shift": c.shift, "milk_type": c.milk_type, "qty": c.qty,
             "fat": c.fat, "snf": c.snf, "rate": c.rate_paise / 100, "amount": c.amount_paise / 100,
-            "created_by": c.created_by, "created_at": _iso(c.created_at), "voided": c.voided_at is not None, "rev": c.rev}
+            "created_by": c.created_by, "created_at": _iso(c.created_at), "voided": c.voided_at is not None,
+            "receipt_channel": c.receipt_channel or "", "receipt_sent_at": _iso(c.receipt_sent_at), "rev": c.rev}
 
 
 def ledger_dict(e: LedgerEntry) -> dict:
@@ -341,6 +342,19 @@ class DairyService:
                        txn_date=col.date, collection_id=col.id, reason=_text(p.get("reason"), "Reason", 300))
         return self._with_balance(s, user, col)
 
+    def _op_collection_receipt(self, s: Session, user: User, p: dict) -> dict:
+        """Records that a receipt for this collection was sent to the farmer by WhatsApp or SMS."""
+        _need(user, P_COLLECTIONS_CREATE)
+        col = s.get(Collection, _uuid(p.get("id")))
+        if not col or col.dairy_id != user.dairy_id or (not can(user.role, P_COLLECTIONS_VIEW_ALL) and col.created_by != user.id):
+            raise DomainError("collection_not_found", "Collection not found", 404)
+        channel = p.get("channel")
+        if channel not in RECEIPT_CHANNELS:
+            raise DomainError("invalid_channel", "Channel must be whatsapp or sms", 422)
+        col.receipt_channel, col.receipt_sent_at = channel, _dt(p.get("sent_at")) or utcnow()
+        col.rev = _next_rev(s, user.dairy_id)
+        return {"collection": collection_dict(col)}
+
     # ---------- manual ledger transactions (Admin only) ----------
     def _op_ledger_adjust(self, s: Session, user: User, p: dict) -> dict:
         _need(user, P_BALANCES_MODIFY)
@@ -367,6 +381,7 @@ class DairyService:
     OPS = {
         "customer.create": "_op_customer_create", "customer.update": "_op_customer_update",
         "collection.create": "_op_collection_create", "collection.void": "_op_collection_void",
+        "collection.receipt": "_op_collection_receipt",
         "ledger.adjust": "_op_ledger_adjust", "ledger.payment": "_op_ledger_payment", "rates.save": "_op_rates_save",
     }
 

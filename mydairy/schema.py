@@ -14,6 +14,7 @@ ROLE_ADMIN = "admin"
 ROLE_COLLECTOR = "milk_collector"
 SHIFTS = ("day", "night")
 MILK_TYPES = ("cow", "buffalo")
+RECEIPT_CHANNELS = ("whatsapp", "sms")
 FARMER_TYPES = ("cow", "buffalo", "both")
 
 
@@ -145,6 +146,9 @@ class Collection(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     voided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # collections are voided, not erased
     voided_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    # Receipt sent to the farmer from the phone: '' (not sent), 'whatsapp' or 'sms', and when it was last sent.
+    receipt_channel: Mapped[str] = mapped_column(String(10), default="", server_default="")
+    receipt_sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     rev: Mapped[int] = mapped_column(BigInteger, default=0)
     __table_args__ = (
         CheckConstraint("shift in ('day','night')", name="ck_collection_shift"),
