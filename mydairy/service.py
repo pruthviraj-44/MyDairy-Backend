@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from .errors import DomainError
 from .locations import STATE, LocationService
 from .permissions import (
-    P_BALANCES_MODIFY, P_BALANCES_VIEW, P_COLLECTIONS_CREATE, P_COLLECTIONS_DELETE, P_COLLECTIONS_VIEW_ALL,
+    P_BALANCES_MODIFY, P_BALANCES_VIEW, P_COLLECTIONS_CREATE, P_COLLECTIONS_DELETE, P_COLLECTIONS_EDIT, P_COLLECTIONS_VIEW_ALL,
     P_CUSTOMERS_MANAGE, P_RATES_MANAGE, P_SETTINGS_MANAGE, can,
 )
 from .rate_engine import RateConfig, RateEngine
@@ -331,11 +331,25 @@ class DairyService:
         cust = self._customer(s, user, p.get("customer_id"))
         if p.get("shift") not in SHIFTS:
             raise DomainError("invalid_shift", "Shift must be day or night", 422)
-        qty, fat, snf = _num(p.get("qty"), "Quantity"), _num(p.get("fat"), "Fat"), _num(p.get("snf"), "SNF")
-        if not (0 < qty <= MAX_QTY):
-            raise DomainError("invalid_qty", "Enter a valid quantity", 422)
         # Milk type: sent by the device, otherwise taken from the farmer type.
         milk_type = p.get("milk_type") or (cust.milk_type if cust.milk_type in MILK_TYPES else None)
+        m = self._measure(s, user, milk_type, p.get("qty"), p.get("fat"), p.get("snf"))
+        when = _dt(p.get("client_created_at"))
+        col = Collection(id=cid, dairy_id=user.dairy_id, customer_id=cust.id, date=_date(p.get("date")), shift=p["shift"],
+                         created_by=user.id, client_created_at=when, rev=_next_rev(s, user.dairy_id), **m)
+        s.add(col)
+        if not cust.active:  # supplying milk again reactivates an inactive customer
+            cust.active, cust.rev = True, _next_rev(s, user.dairy_id)
+        s.flush()
+        self._post(s, user, id=new_id(), customer_id=cust.id, type="collection", amount_paise=col.amount_paise,
+                   txn_date=col.date, collection_id=col.id, client_created_at=when)
+        return self._with_balance(s, user, col)
+
+    def _measure(self, s: Session, user: User, milk_type, qty, fat, snf) -> dict:
+        """Validated milk type, quantity and quality of a collection, with its rate and amount from the server's rate chart."""
+        qty, fat, snf = _num(qty, "Quantity"), _num(fat, "Fat"), _num(snf, "SNF")
+        if not (0 < qty <= MAX_QTY):
+            raise DomainError("invalid_qty", "Enter a valid quantity", 422)
         if milk_type not in MILK_TYPES:
             raise DomainError("milk_type_required", "Select cow or buffalo milk", 422)
         try:  # the server's rate chart is authoritative
@@ -343,17 +357,30 @@ class DairyService:
         except ValueError:
             raise DomainError("below_base_quality", "Fat/SNF is below the base quality", 422)
         rate_paise = round(rate * 100)
-        when = _dt(p.get("client_created_at"))
-        col = Collection(id=cid, dairy_id=user.dairy_id, customer_id=cust.id, date=_date(p.get("date")), shift=p["shift"], milk_type=milk_type,
-                         qty=round(qty, 2), fat=round(fat, 2), snf=round(snf, 2), rate_paise=rate_paise,
-                         amount_paise=round(round(qty, 2) * rate_paise), created_by=user.id, client_created_at=when,
-                         rev=_next_rev(s, user.dairy_id))
-        s.add(col)
-        if not cust.active:  # supplying milk again reactivates an inactive customer
-            cust.active, cust.rev = True, _next_rev(s, user.dairy_id)
+        return {"milk_type": milk_type, "qty": round(qty, 2), "fat": round(fat, 2), "snf": round(snf, 2),
+                "rate_paise": rate_paise, "amount_paise": round(round(qty, 2) * rate_paise)}
+
+    def _op_collection_update(self, s: Session, user: User, p: dict) -> dict:
+        """Owner (Admin) only: corrects milk type, quantity, fat or SNF of a saved collection. The rate is worked out
+        again from the current rate chart, and the collection's ledger line is corrected to the new amount."""
+        _need(user, P_COLLECTIONS_EDIT)
+        col = s.get(Collection, _uuid(p.get("id")))
+        if not col or col.dairy_id != user.dairy_id:
+            raise DomainError("collection_not_found", "Collection not found", 404)
+        if col.voided_at is not None:
+            raise DomainError("collection_voided", "A deleted collection cannot be edited", 409)
+        m = self._measure(s, user, p.get("milk_type", col.milk_type), p.get("qty", col.qty), p.get("fat", col.fat), p.get("snf", col.snf))
+        old_amount = col.amount_paise
+        for k, v in m.items():
+            setattr(col, k, v)
+        col.rev = _next_rev(s, user.dairy_id)
         s.flush()
-        self._post(s, user, id=new_id(), customer_id=cust.id, type="collection", amount_paise=col.amount_paise,
-                   txn_date=col.date, collection_id=col.id, client_created_at=when)
+        if col.amount_paise != old_amount:
+            # A collection has exactly one ledger line: it is corrected to the new amount and synced to every phone.
+            e = s.scalar(select(LedgerEntry).where(LedgerEntry.collection_id == col.id, LedgerEntry.type == "collection"))
+            e.amount_paise = col.amount_paise
+            e.reason = _text(p.get("reason"), "Reason", 300) or f"Edited (was ₹{old_amount / 100:.2f})"
+            e.rev = _next_rev(s, user.dairy_id)
         return self._with_balance(s, user, col)
 
     def _with_balance(self, s: Session, user: User, col: Collection) -> dict:
@@ -514,7 +541,7 @@ class DairyService:
 
     OPS = {
         "customer.create": "_op_customer_create", "customer.update": "_op_customer_update",
-        "collection.create": "_op_collection_create", "collection.void": "_op_collection_void",
+        "collection.create": "_op_collection_create", "collection.void": "_op_collection_void", "collection.update": "_op_collection_update",
         "collection.receipt": "_op_collection_receipt",
         "ledger.adjust": "_op_ledger_adjust", "ledger.payment": "_op_ledger_payment", "rates.save": "_op_rates_save",
         "feed.product.save": "_op_feed_product_save", "feed.issue": "_op_feed_issue", "bill.create": "_op_bill_create",
