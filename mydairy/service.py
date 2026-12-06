@@ -13,16 +13,19 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from . import billing
+from .auth import normalize_phone
 from .errors import DomainError
 from .locations import STATE, LocationService
 from .permissions import (
     P_BALANCES_MODIFY, P_BALANCES_VIEW, P_COLLECTIONS_CREATE, P_COLLECTIONS_DELETE, P_COLLECTIONS_EDIT, P_COLLECTIONS_VIEW_ALL,
-    P_CUSTOMERS_MANAGE, P_RATES_MANAGE, P_SETTINGS_MANAGE, can,
+    P_CUSTOMERS_MANAGE, P_EMPLOYEES_MANAGE, P_RATES_MANAGE, P_SETTINGS_MANAGE, can,
 )
 from .rate_engine import RateConfig, RateEngine
 from .schema import (
-    FARMER_TYPES, FEED_CATEGORIES, FEED_SETTLEMENTS, FEED_UNITS, MILK_TYPES, PAY_METHODS, RECEIPT_CHANNELS, ROLE_ADMIN, SHIFTS,
-    Bill, Collection, Customer, Dairy, FeedIssue, FeedProduct, LedgerEntry, ProcessedOp, RateConfigRow, User, new_id, utcnow,
+    FARMER_TYPES, FEED_CATEGORIES, FEED_SETTLEMENTS, FEED_UNITS, MILK_TYPES, PAY_METHODS, RECEIPT_CHANNELS, ROLE_ADMIN, ROLE_COLLECTOR,
+    SHIFTS, Bill, Collection, Customer, Dairy, FeedIssue, FeedProduct, LedgerEntry, ProcessedOp, RateConfigRow, RefreshSession, User,
+    new_id, utcnow,
 )
 
 log = logging.getLogger("mydairy.service")
@@ -117,6 +120,10 @@ def dairy_dict(d: Dairy) -> dict:
     }
 
 
+def collector_dict(u: User) -> dict:
+    return {"id": u.id, "name": u.name, "phone": u.phone, "active": u.active, "created_at": _iso(u.created_at)}
+
+
 def customer_dict(c: Customer, full: bool) -> dict:
     out = {"id": c.id, "number": c.number, "name": c.name, "village": c.village, "milk_type": c.milk_type, "active": c.active, "rev": c.rev}
     if full:  # Milk Collectors only ever receive the basic fields above
@@ -196,6 +203,7 @@ class DairyService:
         if p.get("language") in ("en", "mr"):
             user.language = p["language"]
         s.add(RateConfigRow(dairy_id=dairy.id, config=json.dumps(RateConfig().to_dict()), updated_by=user.id, rev=_next_rev(s, dairy.id)))
+        billing.start_trial(s, dairy.id)
         s.commit()
         return dairy_dict(dairy)
 
@@ -338,8 +346,14 @@ class DairyService:
         col = Collection(id=cid, dairy_id=user.dairy_id, customer_id=cust.id, date=_date(p.get("date")), shift=p["shift"],
                          created_by=user.id, client_created_at=when, rev=_next_rev(s, user.dairy_id), **m)
         s.add(col)
-        if not cust.active:  # supplying milk again reactivates an inactive customer
-            cust.active, cust.rev = True, _next_rev(s, user.dairy_id)
+        if not cust.active:
+            # Supplying milk again reactivates an inactive customer, if the plan has room for one more active customer.
+            # Otherwise the milk is still recorded and the customer stays inactive; the new rev sends that back to phones
+            # that had already shown them as active.
+            limit = billing.entitlements(s, user.dairy_id).plan.max_customers
+            if limit is None or billing.active_customers(s, user.dairy_id) < limit:
+                cust.active = True
+            cust.rev = _next_rev(s, user.dairy_id)
         s.flush()
         self._post(s, user, id=new_id(), customer_id=cust.id, type="collection", amount_paise=col.amount_paise,
                    txn_date=col.date, collection_id=col.id, client_created_at=when)
@@ -562,12 +576,16 @@ class DairyService:
         try:
             if not handler:
                 raise DomainError("unknown_operation", "Unsupported operation", 422)
+            billing.check_op(s, dairy_id, op_type, op.get("payload") or {})
             data = getattr(self, handler)(s, user, op.get("payload") or {})
             s.add(ProcessedOp(op_id=op_id, dairy_id=dairy_id, user_id=user.id, type=op_type, status="applied", result=json.dumps(data)))
             s.commit()
             return {"op_id": op_id, "status": "applied", "duplicate": False, "data": data}
         except DomainError as e:
             s.rollback()
+            if not e.final:  # refused by the plan: not remembered, so it goes through once the plan is renewed or upgraded
+                log.info("op %s (%s) refused by plan: %s", op_id, op_type, e.code)
+                return {"op_id": op_id, "status": "rejected", "duplicate": False, "error": {"code": e.code, "message": e.message}}
             # A business rejection is final: remember it so retries get the same answer and nothing is half-applied.
             s.add(ProcessedOp(op_id=op_id, dairy_id=dairy_id, user_id=user.id, type=str(op_type)[:40], status="rejected",
                               error_code=e.code, error_message=e.message[:300]))
@@ -692,4 +710,94 @@ class DairyService:
             touched = {e.customer_id for e in sets["ledger"]} | {c.id for c in sets["customers"]}
             bal = self.balances(s, dairy_id, list(touched))
             out["balances"] = [{"customer_id": cid, "balance": bal.get(cid, 0.0)} for cid in sorted(touched)]
+        out["subscription"] = billing.subscription_dict(s, dairy_id, full=can(user.role, P_SETTINGS_MANAGE))
         return out
+
+    # ---------- subscription & collectors (online only) ----------
+    def subscription(self, s: Session, user: User) -> dict:
+        out = billing.subscription_dict(s, _dairy_id(user), full=can(user.role, P_SETTINGS_MANAGE))
+        s.commit()
+        return out
+
+    def _collector(self, s: Session, dairy_id: int, collector_id: int) -> User:
+        u = s.get(User, collector_id)
+        if not u or u.dairy_id != dairy_id or u.role != ROLE_COLLECTOR:
+            raise DomainError("collector_not_found", "Collector not found", 404)
+        return u
+
+    def collectors(self, s: Session, dairy_id: int) -> dict:
+        """A dairy's collectors with today's collections (India date). Shared by the app and the admin panel."""
+        rows = s.scalars(select(User).where(User.dairy_id == dairy_id, User.role == ROLE_COLLECTOR)
+                         .order_by(User.active.desc(), User.name)).all()
+        stats = {uid: (n, qty, last) for uid, n, qty, last in s.execute(
+            select(Collection.created_by, func.count(), func.coalesce(func.sum(Collection.qty), 0), func.max(Collection.created_at))
+            .where(Collection.dairy_id == dairy_id, Collection.date == billing.today(), Collection.voided_at.is_(None))
+            .group_by(Collection.created_by)).all()}
+        items = []
+        for u in rows:
+            n, qty, last = stats.get(u.id, (0, 0, None))
+            items.append({**collector_dict(u), "today": {"collections": n, "litres": round(float(qty), 2), "last_at": _iso(last)}})
+        ent = billing.entitlements(s, dairy_id)
+        return {"items": items, "seats": {"used": billing.active_collectors(s, dairy_id), "limit": ent.plan.max_collectors}}
+
+    def list_collectors(self, s: Session, user: User) -> dict:
+        _need(user, P_EMPLOYEES_MANAGE)
+        return self.collectors(s, _dairy_id(user))
+
+    @staticmethod
+    def _free_number(s: Session, phone: str, dairy_id: int) -> None:
+        """The number must not be in use by an active account. An account that signed in but never set up a dairy is
+        not using it: it is closed (and signed out) so the number can join this dairy."""
+        active = s.scalar(select(User).where(User.phone == phone, User.active.is_(True)))
+        if not active:
+            return
+        if active.dairy_id == dairy_id and active.role == ROLE_COLLECTOR:
+            raise DomainError("collector_exists", "This number is already a collector of your dairy", 409)
+        if active.dairy_id is not None:
+            raise DomainError("phone_in_use", "This number is already used by another dairy account", 409)
+        active.active = False
+        s.execute(update(RefreshSession).where(RefreshSession.user_id == active.id).values(revoked=True))
+        s.flush()
+
+    def add_collector_to(self, s: Session, dairy_id: int, p: dict) -> User:
+        """Adds a Milk Collector by mobile number. They sign in with it and see only Collect and Customers.
+        A collector this dairy deactivated earlier is reactivated (same account, same history). No commit."""
+        phone = normalize_phone(str(p.get("phone") or ""))
+        name = _text(p.get("name"), "Name", 120, required=True)
+        self._free_number(s, phone, dairy_id)
+        billing.check_collector_seat(s, dairy_id)
+        u = s.scalar(select(User).where(User.phone == phone, User.dairy_id == dairy_id, User.role == ROLE_COLLECTOR))
+        if not u:
+            u = User(phone=phone, role=ROLE_COLLECTOR, dairy_id=dairy_id)
+            s.add(u)
+        u.name, u.active = name, True
+        s.flush()
+        return u
+
+    def update_collector_of(self, s: Session, dairy_id: int, collector_id: int, p: dict) -> User:
+        """Rename, deactivate (signed out everywhere at once) or reactivate a collector. No commit."""
+        u = self._collector(s, dairy_id, collector_id)
+        if "name" in p:
+            u.name = _text(p["name"], "Name", 120, required=True)
+        if "active" in p and bool(p["active"]) != u.active:
+            if p["active"]:
+                self._free_number(s, u.phone, dairy_id)
+                billing.check_collector_seat(s, dairy_id)
+                u.active = True
+            else:
+                u.active = False
+                s.execute(update(RefreshSession).where(RefreshSession.user_id == u.id).values(revoked=True))
+        s.flush()
+        return u
+
+    def add_collector(self, s: Session, user: User, p: dict) -> dict:
+        _need(user, P_EMPLOYEES_MANAGE)
+        u = self.add_collector_to(s, _dairy_id(user), p)
+        s.commit()
+        return collector_dict(u)
+
+    def update_collector(self, s: Session, user: User, collector_id: int, p: dict) -> dict:
+        _need(user, P_EMPLOYEES_MANAGE)
+        u = self.update_collector_of(s, _dairy_id(user), collector_id, p)
+        s.commit()
+        return collector_dict(u)

@@ -5,7 +5,7 @@ import uuid
 from datetime import date, datetime, timezone
 
 from sqlalchemy import (
-    BigInteger, Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text,
+    BigInteger, Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, Index, Integer, LargeBinary, String, Text,
     UniqueConstraint, text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -59,12 +59,13 @@ class Dairy(Base):
 class User(Base):
     __tablename__ = "users"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    phone: Mapped[str] = mapped_column(String(13), unique=True)
+    phone: Mapped[str] = mapped_column(String(13), index=True)  # unique among active users only (uq_users_phone_active)
     name: Mapped[str] = mapped_column(String(120), default="")
     role: Mapped[str] = mapped_column(String(20), default=ROLE_ADMIN)
     dairy_id: Mapped[int | None] = mapped_column(ForeignKey("dairies.id"), nullable=True, index=True)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     language: Mapped[str] = mapped_column(String(5), default="en")
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # last API use (at most every few minutes)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
     __table_args__ = (
@@ -72,6 +73,8 @@ class User(Base):
         # Exactly one Admin per dairy, enforced by the database.
         Index("uq_one_admin_per_dairy", "dairy_id", unique=True,
               sqlite_where=text("role = 'admin'"), postgresql_where=text("role = 'admin'")),
+        # A deactivated collector keeps their row; their number can then be added by another dairy as a new row.
+        Index("uq_users_phone_active", "phone", unique=True, sqlite_where=text("active"), postgresql_where=text("active")),
     )
 
 
@@ -297,6 +300,10 @@ class Ad(Base):
     starts_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     ends_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    audience: Mapped[str] = mapped_column(String(20), default="all")  # all | district | plan | dairies
+    audience_values: Mapped[str] = mapped_column(Text, default="[]")  # JSON: district codes, plan ids or dairy ids
+    image_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
     __table_args__ = (Index("ix_ads_active_sort", "active", "sort"),)
 
 
@@ -312,6 +319,200 @@ class Notification(Base):
     body_mr: Mapped[str] = mapped_column(Text, default="")
     is_sample: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    # 'all', or the dairies fixed at sending in notification_targets ('dairy' = the single dairy_id above)
+    audience: Mapped[str] = mapped_column(String(20), default="all")
+    audience_label: Mapped[str] = mapped_column(String(160), default="")
+    scheduled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    seq: Mapped[int | None] = mapped_column(Integer, nullable=True)  # the id apps see; set when it becomes visible
+    recipient_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("staff_users.id"), nullable=True)
     __table_args__ = (
-        CheckConstraint("category in ('announcement','update','subscription','alert')", name="ck_notification_category"),
+        CheckConstraint("category in ('announcement','update','subscription','alert','offer')", name="ck_notification_category"),
+        Index("uq_notifications_seq", "seq", unique=True),
     )
+
+
+class NotificationTarget(Base):
+    __tablename__ = "notification_targets"
+    notification_id: Mapped[int] = mapped_column(ForeignKey("notifications.id"), primary_key=True)
+    dairy_id: Mapped[int] = mapped_column(ForeignKey("dairies.id"), primary_key=True, index=True)
+
+
+class Media(Base):
+    """Small images (ad banners), served publicly at /api/v1/media/{id}; ids are random."""
+    __tablename__ = "media"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    content_type: Mapped[str] = mapped_column(String(30))
+    data: Mapped[bytes] = mapped_column(LargeBinary)
+    size: Mapped[int] = mapped_column(Integer)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("staff_users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+# ---------- company back office: plans, subscriptions, payments ----------
+PLAN_FEATURES = ("bills", "cattle_feed", "analytics")  # milk collection and the customer ledger are in every plan
+SUB_CYCLES = ("trial", "monthly", "yearly")
+PAYMENT_METHODS = ("upi", "cash", "bank", "card")
+PAYMENT_STATUSES = ("pending", "paid", "failed", "refunded")
+PAYMENT_SOURCES = ("manual", "cashfree")
+STAFF_ROLES = ("super_admin", "finance", "support")
+
+
+class StaffUser(Base):
+    """Company office staff who sign in to the admin panel (not dairy users)."""
+    __tablename__ = "staff_users"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    email: Mapped[str] = mapped_column(String(160), unique=True)  # stored lower-case
+    name: Mapped[str] = mapped_column(String(120), default="")
+    password_hash: Mapped[str] = mapped_column(String(200))
+    role: Mapped[str] = mapped_column(String(20))
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    must_change_password: Mapped[bool] = mapped_column(Boolean, default=True)
+    failed_logins: Mapped[int] = mapped_column(Integer, default=0)
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+    __table_args__ = (CheckConstraint("role in ('super_admin','finance','support')", name="ck_staff_role"),)
+
+
+class Plan(Base):
+    """A subscription plan. NULL max_* = unlimited. Prices are list prices; each payment keeps its own amount."""
+    __tablename__ = "plans"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    code: Mapped[str] = mapped_column(String(40), unique=True)
+    name_en: Mapped[str] = mapped_column(String(60))
+    name_mr: Mapped[str] = mapped_column(String(60), default="")
+    description_en: Mapped[str] = mapped_column(String(300), default="")
+    description_mr: Mapped[str] = mapped_column(String(300), default="")
+    color: Mapped[str] = mapped_column(String(9), default="")
+    price_monthly_paise: Mapped[int] = mapped_column(BigInteger, default=0)
+    price_yearly_paise: Mapped[int] = mapped_column(BigInteger, default=0)
+    trial_days: Mapped[int] = mapped_column(Integer, default=0)
+    grace_days: Mapped[int] = mapped_column(Integer, default=7)
+    max_collectors: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_customers: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    features: Mapped[str] = mapped_column(Text, default="[]")  # JSON list of PLAN_FEATURES keys
+    visible: Mapped[bool] = mapped_column(Boolean, default=True)
+    is_default_trial: Mapped[bool] = mapped_column(Boolean, default=False)  # the plan a new dairy starts on
+    sort: Mapped[int] = mapped_column(Integer, default=0)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+    __table_args__ = (
+        CheckConstraint("price_monthly_paise >= 0 and price_yearly_paise >= 0", name="ck_plan_prices"),
+        CheckConstraint("trial_days between 0 and 90", name="ck_plan_trial_days"),
+        CheckConstraint("grace_days between 0 and 30", name="ck_plan_grace_days"),
+        CheckConstraint("(max_collectors is null or max_collectors >= 0) and (max_customers is null or max_customers >= 0)",
+                        name="ck_plan_limits"),
+        Index("uq_one_default_trial_plan", "is_default_trial", unique=True,
+              sqlite_where=text("is_default_trial"), postgresql_where=text("is_default_trial")),
+    )
+
+
+class Subscription(Base):
+    """A dairy's current plan and paid-up period (one row per dairy). Status is worked out from the dates."""
+    __tablename__ = "subscriptions"
+    dairy_id: Mapped[int] = mapped_column(ForeignKey("dairies.id"), primary_key=True)
+    plan_id: Mapped[int] = mapped_column(ForeignKey("plans.id"), index=True)
+    next_plan_id: Mapped[int | None] = mapped_column(ForeignKey("plans.id", name="fk_subscriptions_next_plan"), nullable=True)
+    cycle: Mapped[str] = mapped_column(String(10), default="trial")
+    starts_on: Mapped[date] = mapped_column(Date)
+    ends_on: Mapped[date] = mapped_column(Date)  # last day of service (India date), inclusive
+    suspended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    suspend_reason: Mapped[str] = mapped_column(String(300), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+    __table_args__ = (
+        CheckConstraint("cycle in ('trial','monthly','yearly')", name="ck_subscription_cycle"),
+        Index("ix_subscriptions_ends_on", "ends_on"),
+    )
+
+
+class Payment(Base):
+    """Money a dairy paid the company for a plan period. Recorded by staff (manual) or later by a payment gateway."""
+    __tablename__ = "payments"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    receipt_no: Mapped[str] = mapped_column(String(30), unique=True)
+    dairy_id: Mapped[int] = mapped_column(ForeignKey("dairies.id"), index=True)
+    plan_id: Mapped[int] = mapped_column(ForeignKey("plans.id"))
+    plan_name: Mapped[str] = mapped_column(String(60))  # as it was when paid
+    amount_paise: Mapped[int] = mapped_column(BigInteger)
+    months: Mapped[int] = mapped_column(Integer)
+    period_start: Mapped[date] = mapped_column(Date)
+    period_end: Mapped[date] = mapped_column(Date)
+    method: Mapped[str] = mapped_column(String(10))
+    status: Mapped[str] = mapped_column(String(10), default="pending")
+    source: Mapped[str] = mapped_column(String(10), default="manual")
+    reference: Mapped[str] = mapped_column(String(60), default="")  # UTR / cheque / gateway payment id
+    note: Mapped[str] = mapped_column(String(500), default="")
+    gateway_order_id: Mapped[str | None] = mapped_column(String(80), unique=True, nullable=True)
+    gateway_payload: Mapped[str] = mapped_column(Text, default="")
+    recorded_by: Mapped[int | None] = mapped_column(ForeignKey("staff_users.id"), nullable=True)
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+    __table_args__ = (
+        CheckConstraint("amount_paise > 0", name="ck_payment_amount"),
+        CheckConstraint("months between 1 and 36", name="ck_payment_months"),
+        CheckConstraint("period_end >= period_start", name="ck_payment_period"),
+        CheckConstraint("method in ('upi','cash','bank','card')", name="ck_payment_method"),
+        CheckConstraint("status in ('pending','paid','failed','refunded')", name="ck_payment_status"),
+        CheckConstraint("source in ('manual','cashfree')", name="ck_payment_source"),
+        Index("ix_payments_created", "created_at"),
+    )
+
+
+class SubscriptionEvent(Base):
+    """Append-only history of a dairy's subscription (trial started, payment applied, plan changed, suspended...)."""
+    __tablename__ = "subscription_events"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    dairy_id: Mapped[int] = mapped_column(ForeignKey("dairies.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(30))
+    details: Mapped[str] = mapped_column(Text, default="{}")  # JSON
+    staff_id: Mapped[int | None] = mapped_column(ForeignKey("staff_users.id"), nullable=True)
+    payment_id: Mapped[int | None] = mapped_column(ForeignKey("payments.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class CompanySettings(Base):
+    """Single row (id 1): company details shown on receipts and in the app's renewal screen."""
+    __tablename__ = "company_settings"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    company_name: Mapped[str] = mapped_column(String(160), default="")
+    support_phone: Mapped[str] = mapped_column(String(20), default="")
+    support_email: Mapped[str] = mapped_column(String(160), default="")
+    address: Mapped[str] = mapped_column(String(300), default="")
+    upi_id: Mapped[str] = mapped_column(String(80), default="")
+    gstin: Mapped[str] = mapped_column(String(15), default="")
+    receipt_prefix: Mapped[str] = mapped_column(String(20), default="MD-")
+    next_receipt_no: Mapped[int] = mapped_column(BigInteger, default=1)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class StaffSession(Base):
+    """Admin panel sign-in. The panel holds the random token; only its SHA-256 is stored."""
+    __tablename__ = "staff_sessions"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    staff_id: Mapped[int] = mapped_column(ForeignKey("staff_users.id"), index=True)
+    digest: Mapped[str] = mapped_column(String(64), unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    ip: Mapped[str] = mapped_column(String(45), default="")
+    user_agent: Mapped[str] = mapped_column(String(200), default="")
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class AuditLog(Base):
+    """Activity log of the admin panel: who changed what, for which dairy, from where."""
+    __tablename__ = "audit_log"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    staff_id: Mapped[int | None] = mapped_column(ForeignKey("staff_users.id"), nullable=True, index=True)
+    action: Mapped[str] = mapped_column(String(40))
+    dairy_id: Mapped[int | None] = mapped_column(ForeignKey("dairies.id"), nullable=True, index=True)
+    target_type: Mapped[str] = mapped_column(String(20), default="")
+    target_id: Mapped[str] = mapped_column(String(40), default="")
+    summary: Mapped[str] = mapped_column(String(300), default="")
+    details: Mapped[str] = mapped_column(Text, default="{}")
+    ip: Mapped[str] = mapped_column(String(45), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)

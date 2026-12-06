@@ -28,7 +28,6 @@ def make_engine(url: str) -> Engine:
             cur.close()
 
         return engine
-
     connect_args = {"prepare_threshold": None} if "+psycopg" in url else {}
     return create_engine(url, poolclass=NullPool, connect_args=connect_args)
 

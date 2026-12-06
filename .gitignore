@@ -10,3 +10,5 @@ __pycache__/
 htmlcov/
 data/mydairy.db
 data/mydairy.db-*
+deploy/vps/.env
+deploy/vps/backups/

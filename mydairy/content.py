@@ -1,30 +1,50 @@
-"""Company-managed content: private ad slides and notifications (stored on the server, cached by the app)."""
+"""Company-managed content: private ad slides and notifications (stored on the server, cached by the app).
+
+Ads follow their audience each time the app refreshes. A notification's dairies are fixed when it is sent
+(notification_targets). Apps page notifications by `seq`, which they see as the id: it is given when a notification
+becomes visible, so a scheduled one released later still comes after everything an app has already read.
+"""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import base64
+import json
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, exists, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from .admin_data import AD_AUDIENCES, ad_audience_ok, resolve_audience
 from .errors import DomainError
-from .schema import Ad, Notification, User, utcnow
+from .schema import Ad, Dairy, Media, Notification, NotificationTarget, StaffUser, Subscription, User, utcnow
 
 AD_FIELDS = ("title_en", "title_mr", "body_en", "body_mr", "image_url", "cta_label_en", "cta_label_mr", "cta_url", "sort", "active")
+AD_LIMITS = {"title_en": 120, "title_mr": 120, "body_en": 300, "body_mr": 300, "image_url": 500, "cta_label_en": 40,
+             "cta_label_mr": 40, "cta_url": 500}
 AD_DATES = ("starts_at", "ends_at")
-NOTE_FIELDS = ("dairy_id", "category", "title_en", "title_mr", "body_en", "body_mr")
-CATEGORIES = ("announcement", "update", "subscription", "alert")
+CATEGORIES = ("announcement", "update", "subscription", "alert", "offer")
+MAX_IMAGE_BYTES = 400 * 1024
+IMAGE_TYPES = {b"\x89PNG\r\n\x1a\n": "image/png", b"\xff\xd8\xff": "image/jpeg", b"RIFF": "image/webp"}
 
 
 def _iso(d):
     return d.isoformat() + "Z" if d else None
 
 
-def ad_dict(a: Ad) -> dict:
-    return {**{f: getattr(a, f) for f in AD_FIELDS}, "id": a.id, "is_sample": a.is_sample}
+def _image_url(a: Ad, base_url: str) -> str:
+    return f"{base_url}/api/v1/media/{a.image_id}" if a.image_id else a.image_url
 
 
-def ad_admin_dict(a: Ad) -> dict:
-    return {**ad_dict(a), **{f: _iso(getattr(a, f)) for f in AD_DATES}}
+def ad_dict(a: Ad, base_url: str = "") -> dict:
+    return {**{f: getattr(a, f) for f in AD_FIELDS}, "image_url": _image_url(a, base_url), "id": a.id, "is_sample": a.is_sample}
+
+
+def ad_admin_dict(a: Ad, base_url: str = "") -> dict:
+    now = utcnow()
+    state = ("paused" if not a.active else "scheduled" if a.starts_at and a.starts_at > now
+             else "ended" if a.ends_at and a.ends_at < now else "live")
+    return {**ad_dict(a, base_url), **{f: _iso(getattr(a, f)) for f in AD_DATES}, "image_id": a.image_id, "state": state,
+            "audience": a.audience, "audience_values": json.loads(a.audience_values or "[]")}
 
 
 def _utc(value, field: str) -> datetime | None:
@@ -38,53 +58,195 @@ def _utc(value, field: str) -> datetime | None:
         raise DomainError("invalid_date", f"{field} must be an ISO date-time", 422) from None
 
 
-def list_ads(s: Session) -> dict:
-    """Every ad, including inactive and scheduled ones (company back office)."""
-    return {"items": [ad_admin_dict(a) for a in s.scalars(select(Ad).order_by(Ad.sort, Ad.id))]}
+def list_ads(s: Session, base_url: str = "") -> dict:
+    """Every ad, including paused, scheduled and ended ones (company back office)."""
+    return {"items": [ad_admin_dict(a, base_url) for a in s.scalars(select(Ad).order_by(Ad.sort, Ad.id))]}
 
 
 def note_dict(n: Notification) -> dict:
-    return {"id": n.id, "category": n.category, "title_en": n.title_en, "title_mr": n.title_mr, "body_en": n.body_en,
-            "body_mr": n.body_mr, "is_sample": n.is_sample, "created_at": _iso(n.created_at)}
+    return {"id": n.seq, "category": n.category, "title_en": n.title_en, "title_mr": n.title_mr, "body_en": n.body_en,
+            "body_mr": n.body_mr, "is_sample": n.is_sample, "created_at": _iso(n.scheduled_at or n.created_at)}
 
 
-def content_for(s: Session, user: User, since_id: int = 0) -> dict:
-    """Active ads plus notifications newer than `since_id` addressed to this user's dairy or to everyone."""
+def release_due(s: Session) -> None:
+    """Gives a seq to notifications whose time has come (sent now, or scheduled and now due)."""
     now = utcnow()
+    due = s.scalars(select(Notification).where(Notification.seq.is_(None),
+                                               or_(Notification.scheduled_at.is_(None), Notification.scheduled_at <= now))
+                    .order_by(func.coalesce(Notification.scheduled_at, Notification.created_at), Notification.id)).all()
+    if not due:
+        return
+    try:
+        top = s.scalar(select(func.coalesce(func.max(Notification.seq), 0)))
+        for i, n in enumerate(due, 1):
+            n.seq = top + i
+        s.commit()
+    except IntegrityError:  # another request released them at the same moment
+        s.rollback()
+
+
+def content_for(s: Session, user: User, since_id: int = 0, base_url: str = "") -> dict:
+    """Ads for this dairy's audience, plus notifications newer than `since_id` sent to this dairy or to everyone."""
+    release_due(s)
+    now = utcnow()
+    district, plan_id = "", None
+    if user.dairy_id is not None:
+        d = s.get(Dairy, user.dairy_id)
+        sub = s.get(Subscription, user.dairy_id)
+        district, plan_id = d.district_code, sub.plan_id if sub else None
     ads = s.scalars(select(Ad).where(Ad.active.is_(True), or_(Ad.starts_at.is_(None), Ad.starts_at <= now),
-                                     or_(Ad.ends_at.is_(None), Ad.ends_at >= now)).order_by(Ad.sort, Ad.id).limit(10)).all()
-    notes = s.scalars(select(Notification).where(Notification.id > since_id,
-                                                 or_(Notification.dairy_id.is_(None), Notification.dairy_id == user.dairy_id))
-                      .order_by(Notification.id).limit(200)).all()
-    return {"ads": [ad_dict(a) for a in ads], "notifications": [note_dict(n) for n in notes]}
+                                     or_(Ad.ends_at.is_(None), Ad.ends_at >= now)).order_by(Ad.sort, Ad.id).limit(50)).all()
+    ads = [a for a in ads if ad_audience_ok(a.audience, json.loads(a.audience_values or "[]"), dairy_id=user.dairy_id,
+                                            district_code=district, plan_id=plan_id)][:10]
+    # 'all' rows: to everyone (dairy_id NULL) or, from the older API, to one dairy (dairy_id set)
+    to_me = or_(Notification.dairy_id.is_(None), Notification.dairy_id == user.dairy_id)
+    mine = and_(Notification.audience == "all", to_me)
+    if user.dairy_id is not None:
+        mine = or_(mine, exists().where(NotificationTarget.notification_id == Notification.id,
+                                        NotificationTarget.dairy_id == user.dairy_id))
+    notes = s.scalars(select(Notification).where(Notification.seq.is_not(None), Notification.seq > since_id, mine)
+                      .order_by(Notification.seq).limit(200)).all()
+    return {"ads": [ad_dict(a, base_url) for a in ads], "notifications": [note_dict(n) for n in notes]}
 
 
-def save_ad(s: Session, data: dict, ad_id: int | None = None) -> dict:
-    ad = s.get(Ad, ad_id) if ad_id else Ad()
+# ---------- ads (admin panel) ----------
+def save_ad(s: Session, data: dict, ad_id: int | None = None, staff_id: int | None = None, base_url: str = "") -> dict:
+    ad = s.get(Ad, ad_id) if ad_id else Ad(audience="all", audience_values="[]", created_by=staff_id)
     if not ad:
         raise DomainError("not_found", "Ad not found", 404)
     for f in AD_FIELDS:
         if f in data:
-            setattr(ad, f, data[f])
+            v = data[f]
+            if f in AD_LIMITS:
+                v = "" if v is None else str(v).strip()
+                if len(v) > AD_LIMITS[f]:
+                    raise DomainError("too_long", f"{f} is too long", 422)
+            elif f == "sort":
+                v = int(v or 0)
+            elif f == "active":
+                v = bool(v)
+            setattr(ad, f, v)
     for f in AD_DATES:
         if f in data:
             setattr(ad, f, _utc(data[f], f))
-    if not (ad.title_en or ad.image_url):
+    if ad.starts_at and ad.ends_at and ad.ends_at < ad.starts_at:
+        raise DomainError("invalid_period", "The end date is before the start date", 422)
+    if "audience" in data:
+        if data["audience"] not in AD_AUDIENCES:
+            raise DomainError("invalid_audience", "Audience must be all, district, plan or dairies", 422)
+        values = data.get("audience_values") or []
+        if data["audience"] != "all" and (not isinstance(values, list) or not values):
+            raise DomainError("empty_audience", "Choose who sees this ad", 422)
+        ad.audience, ad.audience_values = data["audience"], json.dumps([str(v) for v in values] if data["audience"] != "all" else [])
+    if "image_id" in data:
+        if data["image_id"] and not s.get(Media, str(data["image_id"])):
+            raise DomainError("image_not_found", "Upload the image again", 422)
+        ad.image_id = data["image_id"] or None
+    if not (ad.title_en or ad.image_url or ad.image_id):
         raise DomainError("required", "An ad needs a title or an image", 422)
+    if ad.cta_url and not ad.cta_url.startswith(("https://", "mydairy://")):
+        raise DomainError("invalid_link", "Links must start with https:// or mydairy://", 422)
+    if not ad_id and "sort" not in data:
+        ad.sort = (s.scalar(select(func.max(Ad.sort))) or 0) + 1
     s.add(ad)
-    s.commit()
-    return ad_admin_dict(ad)
+    s.flush()
+    return ad_admin_dict(ad, base_url)
 
 
-def create_notification(s: Session, data: dict) -> dict:
-    if not str(data.get("title_en", "")).strip():
-        raise DomainError("required", "title_en is required", 422)
-    if data.get("category", "announcement") not in CATEGORIES:
+def reorder_ads(s: Session, ids: list[int]) -> None:
+    for i, ad_id in enumerate(ids, 1):
+        s.execute(update(Ad).where(Ad.id == int(ad_id)).values(sort=i))
+    s.flush()
+
+
+def save_image(s: Session, data_base64: str, staff_id: int | None = None) -> Media:
+    try:
+        raw = base64.b64decode(data_base64.split(",", 1)[-1], validate=True)
+    except (ValueError, TypeError):
+        raise DomainError("invalid_image", "The image could not be read", 422)
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise DomainError("image_too_large", "Use an image under 400 KB", 422)
+    kind = next((t for sig, t in IMAGE_TYPES.items() if raw.startswith(sig)), None)
+    if kind == "image/webp" and raw[8:12] != b"WEBP":
+        kind = None
+    if not kind:
+        raise DomainError("invalid_image", "Use a PNG, JPG or WebP image", 422)
+    m = Media(content_type=kind, data=raw, size=len(raw), created_by=staff_id)
+    s.add(m)
+    s.flush()
+    return m
+
+
+# ---------- notifications ----------
+def _text(data: dict, field: str, n: int, required: bool = False) -> str:
+    v = str(data.get(field) or "").strip()
+    if required and not v:
+        raise DomainError("required", f"{field} is required", 422)
+    if len(v) > n:
+        raise DomainError("too_long", f"{field} must be at most {n} characters", 422)
+    return v
+
+
+def send_notification(s: Session, data: dict, staff_id: int | None = None) -> Notification:
+    """Sends now or at `scheduled_at`. The audience is resolved to dairies now ('all' also reaches dairies that join later)."""
+    category = data.get("category", "announcement")
+    if category not in CATEGORIES:
         raise DomainError("invalid_category", "Unknown category", 422)
-    n = Notification(**{f: data[f] for f in NOTE_FIELDS if f in data})
+    when = _utc(data.get("scheduled_at"), "scheduled_at")
+    now = utcnow()
+    if when and when <= now + timedelta(minutes=1):
+        when = None  # "schedule" for now or the past = send now
+    if when and when > now + timedelta(days=60):
+        raise DomainError("invalid_date", "Schedule at most 60 days ahead", 422)
+    targets, label = resolve_audience(s, data.get("audience", "all"), data.get("audience_values") or [])
+    n = Notification(category=category, title_en=_text(data, "title_en", 80, True), title_mr=_text(data, "title_mr", 80),
+                     body_en=_text(data, "body_en", 240), body_mr=_text(data, "body_mr", 240), is_sample=False,
+                     audience="all" if targets is None else "targets", audience_label=label, scheduled_at=when,
+                     recipient_count=s.scalar(select(func.count()).select_from(Dairy)) if targets is None else len(targets),
+                     created_by=staff_id)
     s.add(n)
-    s.commit()
-    return note_dict(n)
+    s.flush()
+    for dairy_id in targets or []:
+        s.add(NotificationTarget(notification_id=n.id, dairy_id=dairy_id))
+    s.flush()
+    return n
+
+
+def note_admin_dict(n: Notification, staff_name: str = "") -> dict:
+    return {**note_dict(n), "id": n.id, "seq": n.seq, "status": "sent" if n.seq is not None else "scheduled",
+            "audience": n.audience, "audience_label": n.audience_label or ("All dairies" if n.audience == "all" else ""),
+            "recipient_count": n.recipient_count, "scheduled_at": _iso(n.scheduled_at), "created_by_name": staff_name}
+
+
+def list_notifications(s: Session, limit: int = 50, offset: int = 0) -> dict:
+    release_due(s)
+    q = select(Notification, StaffUser.name).outerjoin(StaffUser, StaffUser.id == Notification.created_by)
+    total = s.scalar(select(func.count()).select_from(Notification))
+    rows = s.execute(q.order_by(func.coalesce(Notification.scheduled_at, Notification.created_at).desc(), Notification.id.desc())
+                     .limit(limit).offset(offset)).all()
+    return {"items": [note_admin_dict(n, name or "") for n, name in rows], "total": total, "limit": limit, "offset": offset}
+
+
+def cancel_scheduled(s: Session, note_id: int) -> Notification:
+    n = s.get(Notification, note_id)
+    if not n:
+        raise DomainError("not_found", "Notification not found", 404)
+    if n.seq is not None:
+        raise DomainError("already_sent", "This notification has already been sent", 409)
+    s.execute(NotificationTarget.__table__.delete().where(NotificationTarget.notification_id == n.id))
+    s.delete(n)
+    s.flush()
+    return n
+
+
+def renewal_reminder(s: Session, dairy_ids: list[int], staff_id: int | None = None) -> Notification:
+    """In-app reminder, in English and Marathi, to the chosen dairies."""
+    return send_notification(s, {
+        "category": "subscription", "audience": "dairies", "audience_values": dairy_ids,
+        "title_en": "Renew your MyDairy plan", "title_mr": "तुमचा MyDairy प्लॅन नूतनीकरण करा",
+        "body_en": "Your plan ends soon. Renew it to keep adding collections. Open You → Subscription.",
+        "body_mr": "तुमचा प्लॅन लवकरच संपत आहे. नवीन संकलन सुरू ठेवण्यासाठी नूतनीकरण करा. तुम्ही → सदस्यता उघडा.",
+    }, staff_id)
 
 
 def seed_samples(s: Session) -> None:
@@ -104,3 +266,4 @@ def seed_samples(s: Session) -> None:
                          body_en="Sample update notice. Real update messages will be sent by the company.", body_mr="नमुना अपडेट सूचना.", is_sample=True),
         ])
     s.commit()
+    release_due(s)

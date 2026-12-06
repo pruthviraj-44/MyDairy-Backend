@@ -8,3 +8,5 @@ __pycache__
 .pytest_cache
 data/mydairy.db
 data/mydairy.db-*
+deploy/
+tests/

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request, Response
@@ -14,13 +14,15 @@ from sqlalchemy.orm import Session
 from starlette.middleware.cors import CORSMiddleware
 
 from . import content
+from .admin_api import admin_router
 from .auth import AuthService, DemoOtpSender, OtpSender, user_dict
 from .config import Settings, load_settings
 from .db import make_engine, make_session_factory, run_migrations
 from .errors import DomainError
 from .locations import LocationService
-from .schema import User
+from .schema import Media, User, utcnow
 from .service import DairyService
+from .staff import StaffService
 
 log = logging.getLogger("mydairy.api")
 API_VERSION = "v1"
@@ -70,8 +72,9 @@ def create_app(settings: Settings | None = None, migrate: bool = True, otp_sende
     app = FastAPI(title="MyDairy API", version="1.0.0", docs_url=None if cfg.is_production else "/api/docs",
                   openapi_url=None if cfg.is_production else "/api/openapi.json", redoc_url=None)
     app.state.settings, app.state.session_factory, app.state.engine = cfg, sf, engine
-    app.add_middleware(CORSMiddleware, allow_origins=cfg.cors_origins or [], allow_credentials=False,
-                       allow_methods=["GET", "POST", "PATCH"], allow_headers=["Authorization", "Content-Type", "X-Company-Token"])
+    # Browser origins: the web app (CORS_ORIGINS) and the admin panel (ADMIN_PANEL_ORIGINS). Bearer tokens, no cookies.
+    app.add_middleware(CORSMiddleware, allow_origins=[*cfg.cors_origins, *cfg.admin_panel_origins], allow_credentials=False,
+                       allow_methods=["GET", "POST", "PATCH", "DELETE"], allow_headers=["Authorization", "Content-Type"])
 
     @app.exception_handler(DomainError)
     async def _domain(_: Request, e: DomainError):
@@ -94,7 +97,15 @@ def create_app(settings: Settings | None = None, migrate: bool = True, otp_sende
         scheme, _, token = authorization.partition(" ")
         if scheme.lower() != "bearer" or not token:
             raise DomainError("unauthorized", "Please sign in again", 401)
-        return auth.user_from_access(s, token)
+        user = auth.user_from_access(s, token)
+        now = utcnow()
+        if user.last_seen_at is None or now - user.last_seen_at > timedelta(minutes=5):  # "last sync" in the admin panel
+            user.last_seen_at = now
+            s.commit()
+        return user
+
+    def base_url(request: Request) -> str:
+        return cfg.public_base_url or str(request.base_url).rstrip("/")
 
     r = APIRouter(prefix=f"/api/{API_VERSION}")
 
@@ -172,6 +183,23 @@ def create_app(settings: Settings | None = None, migrate: bool = True, otp_sende
             raise DomainError("setup_required", "Complete the dairy setup first", 409)
         return {"configs": dairy.rate_configs(s, user.dairy_id)}
 
+    # ---- subscription & collectors ----
+    @r.get("/subscription")
+    def subscription(user: User = Depends(current_user), s: Session = Depends(db)):
+        return dairy.subscription(s, user)
+
+    @r.get("/dairy/collectors")
+    def list_collectors(user: User = Depends(current_user), s: Session = Depends(db)):
+        return dairy.list_collectors(s, user)
+
+    @r.post("/dairy/collectors")
+    def add_collector(body: dict[str, Any], user: User = Depends(current_user), s: Session = Depends(db)):
+        return dairy.add_collector(s, user, body)
+
+    @r.patch("/dairy/collectors/{collector_id}")
+    def update_collector(collector_id: int, body: dict[str, Any], user: User = Depends(current_user), s: Session = Depends(db)):
+        return dairy.update_collector(s, user, collector_id, body)
+
     # ---- reads ----
     @r.get("/customers")
     def customers(q: str = Query("", max_length=60), active: bool | None = None, limit: int = Query(50, ge=1, le=200),
@@ -200,31 +228,20 @@ def create_app(settings: Settings | None = None, migrate: bool = True, otp_sende
 
     # ---- company content: private ads + notifications ----
     @r.get("/content")
-    def get_content(response: Response, since_id: int = Query(0, ge=0), user: User = Depends(current_user), s: Session = Depends(db)):
+    def get_content(request: Request, response: Response, since_id: int = Query(0, ge=0), user: User = Depends(current_user),
+                    s: Session = Depends(db)):
         response.headers["Cache-Control"] = "no-store"  # ad changes must show on the next refresh
-        return content.content_for(s, user, since_id)
+        return content.content_for(s, user, since_id, base_url(request))
 
-    def company(x_company_token: str = Header(default="")) -> None:
-        # Management API for the company back office. Disabled unless COMPANY_ADMIN_TOKEN is configured.
-        import hmac
-        if not cfg.company_token or not hmac.compare_digest(x_company_token, cfg.company_token):
-            raise DomainError("forbidden", "Company access only", 403)
+    @r.get("/media/{media_id}")
+    def media(media_id: str, s: Session = Depends(db)):
+        """Ad images. Public (the app's image loader sends no token); ids are random and never listed."""
+        m = s.get(Media, media_id[:36])
+        if not m:
+            raise DomainError("not_found", "Not found", 404)
+        return Response(m.data, media_type=m.content_type, headers={"Cache-Control": "public, max-age=31536000, immutable",
+                                                                    "X-Content-Type-Options": "nosniff"})
 
-    @r.get("/company/ads", dependencies=[Depends(company)])
-    def list_ads(s: Session = Depends(db)):
-        return content.list_ads(s)
-
-    @r.post("/company/ads", dependencies=[Depends(company)])
-    def create_ad(body: dict[str, Any], s: Session = Depends(db)):
-        return content.save_ad(s, body)
-
-    @r.patch("/company/ads/{ad_id}", dependencies=[Depends(company)])
-    def update_ad(ad_id: int, body: dict[str, Any], s: Session = Depends(db)):
-        return content.save_ad(s, body, ad_id)
-
-    @r.post("/company/notifications", dependencies=[Depends(company)])
-    def create_notification(body: dict[str, Any], s: Session = Depends(db)):
-        return content.create_notification(s, body)
-
+    r.include_router(admin_router(db, StaffService(cfg), dairy, base_url))
     app.include_router(r)
     return app

@@ -1,0 +1,35 @@
+{
+	email {$ACME_EMAIL}
+}
+
+# The API (the mobile app and the admin panel call this).
+{$API_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy api:8000
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		-Server
+	}
+}
+
+# Optional: serve the admin panel from this VPS too. Set ADMIN_DOMAIN in .env (unset = internal port 8081, unused) and copy the built panel into ./admin
+# (scripts/publish-admin.sh --vps in the MyDairy app repository). Leave ADMIN_DOMAIN empty to keep it on Cloudflare.
+{$ADMIN_DOMAIN} {
+	root * /srv/admin
+	encode zstd gzip
+	file_server
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		X-Robots-Tag "noindex, nofollow"
+		Referrer-Policy no-referrer
+		Content-Security-Policy "default-src 'self'; connect-src 'self' https://{$API_DOMAIN}; img-src 'self' data: blob: https://{$API_DOMAIN}; style-src 'self' 'unsafe-inline'; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+		-Server
+	}
+	@html path / /index.html
+	header @html Cache-Control "no-cache"
+	@assets path /assets/*
+	header @assets Cache-Control "public, max-age=31536000, immutable"
+}

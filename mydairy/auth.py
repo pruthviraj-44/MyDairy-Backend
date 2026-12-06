@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from .config import Settings
 from .errors import DomainError
 from .permissions import permissions_for
-from .schema import OtpChallenge, RefreshSession, User, utcnow
+from .schema import ROLE_ADMIN, OtpChallenge, RefreshSession, User, utcnow
 
 log = logging.getLogger("mydairy.auth")
 INDIAN_MOBILE = re.compile(r"^(?:\+?91|0)?([6-9]\d{9})$")
@@ -79,8 +79,10 @@ class AuthService:
             s.commit()
             raise bad
         ch.used = True
-        user = s.scalar(select(User).where(User.phone == ch.phone))
-        if user and not user.active:
+        # A number has at most one active account. Rows left by deactivated collectors (or closed unused sign-ups) do not
+        # block it; a disabled dairy owner does.
+        user = s.scalar(select(User).where(User.phone == ch.phone, User.active.is_(True)))
+        if not user and s.scalar(select(User.id).where(User.phone == ch.phone, User.role == ROLE_ADMIN, User.dairy_id.is_not(None))):
             s.commit()
             raise DomainError("account_disabled", "This account has been disabled", 403)
         if not user:

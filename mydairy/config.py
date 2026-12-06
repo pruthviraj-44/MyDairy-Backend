@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -29,7 +29,13 @@ class Settings:
     otp_max_requests: int
     cors_origins: list[str]
     locations_db: str
-    company_token: str
+    # Admin panel: browser origins allowed to call the API (e.g. https://static-pages.<you>.workers.dev), and staff
+    # session lengths: signed out after `staff_idle_hours` without use, and after `staff_session_days` at most.
+    admin_panel_origins: list[str] = field(default_factory=list)
+    staff_idle_hours: int = 12
+    staff_session_days: int = 7
+    # Public https address of this API (used for ad image links); empty = taken from each request.
+    public_base_url: str = ""
 
     @property
     def is_production(self) -> bool:
@@ -53,12 +59,15 @@ def load_settings() -> Settings:
         otp_max_requests=int(os.environ.get("OTP_MAX_REQUESTS_PER_15MIN", "5")),
         cors_origins=[o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()],
         locations_db=os.environ.get("LOCATIONS_DB", str(BACKEND_DIR / "data" / "villages.db")),
-        company_token=os.environ.get("COMPANY_ADMIN_TOKEN", ""),
+        admin_panel_origins=[o.strip().rstrip("/") for o in os.environ.get("ADMIN_PANEL_ORIGINS", "").split(",") if o.strip()],
+        staff_idle_hours=int(os.environ.get("STAFF_IDLE_HOURS", "12")),
+        staff_session_days=int(os.environ.get("STAFF_SESSION_DAYS", "7")),
+        public_base_url=os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/"),
     )
     if len(s.jwt_secret) < 32 or len(s.otp_hmac_secret) < 32:
         raise RuntimeError("JWT_SECRET and OTP_HMAC_SECRET must be set (32+ chars) in the environment")
     if prod and s.demo_mode:
         raise RuntimeError("DEMO_MODE must be off when APP_ENV=production")
-    if prod and "*" in s.cors_origins:
+    if prod and ("*" in s.cors_origins or "*" in s.admin_panel_origins):
         raise RuntimeError("CORS_ORIGINS must list explicit origins in production")
     return s
