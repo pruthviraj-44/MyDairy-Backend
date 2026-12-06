@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from starlette.middleware.cors import CORSMiddleware
 
 from . import content
+from . import push as phone_push
 from .admin_api import admin_router
 from .auth import AuthService, DemoOtpSender, OtpSender, user_dict
 from .config import Settings, load_settings
@@ -55,7 +56,8 @@ def _err(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(status_code=status, content={"error": {"code": code, "message": message}})
 
 
-def create_app(settings: Settings | None = None, migrate: bool = True, otp_sender: OtpSender | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, migrate: bool = True, otp_sender: OtpSender | None = None,
+               push_sender: phone_push.Sender | None = None) -> FastAPI:
     cfg = settings or load_settings()
     if migrate:
         run_migrations(cfg.database_url)
@@ -72,6 +74,12 @@ def create_app(settings: Settings | None = None, migrate: bool = True, otp_sende
     app = FastAPI(title="MyDairy API", version="1.0.0", docs_url=None if cfg.is_production else "/api/docs",
                   openapi_url=None if cfg.is_production else "/api/openapi.json", redoc_url=None)
     app.state.settings, app.state.session_factory, app.state.engine = cfg, sf, engine
+    # Phone push: a background thread sends new notifications (not in tests, which call push.deliver_due themselves).
+    pusher = phone_push.PushWorker(sf, push_sender or phone_push.expo_sender)
+    app.state.pusher = pusher
+    if cfg.push_enabled and cfg.env != "test":
+        app.add_event_handler("startup", pusher.start)
+        app.add_event_handler("shutdown", pusher.stop)
     # Browser origins: the web app (CORS_ORIGINS) and the admin panel (ADMIN_PANEL_ORIGINS). Bearer tokens, no cookies.
     app.add_middleware(CORSMiddleware, allow_origins=[*cfg.cors_origins, *cfg.admin_panel_origins], allow_credentials=False,
                        allow_methods=["GET", "POST", "PATCH", "DELETE"], allow_headers=["Authorization", "Content-Type"])
@@ -233,6 +241,17 @@ def create_app(settings: Settings | None = None, migrate: bool = True, otp_sende
         response.headers["Cache-Control"] = "no-store"  # ad changes must show on the next refresh
         return content.content_for(s, user, since_id, base_url(request))
 
+    # ---- phone push notifications ----
+    @r.post("/push/token")
+    def push_token(body: dict[str, Any], user: User = Depends(current_user), s: Session = Depends(db)):
+        """Saves this phone's Expo push token (sent after sign-in and on each app start)."""
+        return phone_push.register(s, user, body)
+
+    @r.post("/push/unregister")
+    def push_unregister(body: dict[str, Any], user: User = Depends(current_user), s: Session = Depends(db)):
+        """Stops pushes to this phone (sent before sign-out)."""
+        return phone_push.unregister(s, user, str(body.get("token") or ""))
+
     @r.get("/media/{media_id}")
     def media(media_id: str, s: Session = Depends(db)):
         """Ad images. Public (the app's image loader sends no token); ids are random and never listed."""
@@ -242,6 +261,6 @@ def create_app(settings: Settings | None = None, migrate: bool = True, otp_sende
         return Response(m.data, media_type=m.content_type, headers={"Cache-Control": "public, max-age=31536000, immutable",
                                                                     "X-Content-Type-Options": "nosniff"})
 
-    r.include_router(admin_router(db, StaffService(cfg), dairy, base_url))
+    r.include_router(admin_router(db, StaffService(cfg), dairy, base_url, pusher.wake))
     app.include_router(r)
     return app

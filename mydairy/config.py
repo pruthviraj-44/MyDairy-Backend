@@ -36,6 +36,8 @@ class Settings:
     staff_session_days: int = 7
     # Public https address of this API (used for ad image links); empty = taken from each request.
     public_base_url: str = ""
+    # Phone push notifications through Expo (PUSH_ENABLED=false turns the sender off; the app still checks in the background).
+    push_enabled: bool = True
 
     @property
     def is_production(self) -> bool:
@@ -63,6 +65,7 @@ def load_settings() -> Settings:
         staff_idle_hours=int(os.environ.get("STAFF_IDLE_HOURS", "12")),
         staff_session_days=int(os.environ.get("STAFF_SESSION_DAYS", "7")),
         public_base_url=os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/"),
+        push_enabled=_bool("PUSH_ENABLED", True),
     )
     if len(s.jwt_secret) < 32 or len(s.otp_hmac_secret) < 32:
         raise RuntimeError("JWT_SECRET and OTP_HMAC_SECRET must be set (32+ chars) in the environment")

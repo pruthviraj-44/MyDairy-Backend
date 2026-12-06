@@ -215,7 +215,8 @@ def send_notification(s: Session, data: dict, staff_id: int | None = None) -> No
 def note_admin_dict(n: Notification, staff_name: str = "") -> dict:
     return {**note_dict(n), "id": n.id, "seq": n.seq, "status": "sent" if n.seq is not None else "scheduled",
             "audience": n.audience, "audience_label": n.audience_label or ("All dairies" if n.audience == "all" else ""),
-            "recipient_count": n.recipient_count, "scheduled_at": _iso(n.scheduled_at), "created_by_name": staff_name}
+            "recipient_count": n.recipient_count, "scheduled_at": _iso(n.scheduled_at), "created_by_name": staff_name,
+            "pushed_at": _iso(n.pushed_at), "push_count": n.push_count}
 
 
 def list_notifications(s: Session, limit: int = 50, offset: int = 0) -> dict:

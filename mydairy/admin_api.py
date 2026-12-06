@@ -55,7 +55,8 @@ def _csv(name: str, header: list[str], rows: list[list]) -> Response:
                     headers={"Content-Disposition": f'attachment; filename="{name}-{billing.today().isoformat()}.csv"'})
 
 
-def admin_router(db: Callable, staff: StaffService, dairy: DairyService, base_url: Callable[[Request], str]) -> APIRouter:
+def admin_router(db: Callable, staff: StaffService, dairy: DairyService, base_url: Callable[[Request], str],
+                 wake_push: Callable[[], None] = lambda: None) -> APIRouter:
     r = APIRouter(prefix="/admin")
 
     def session(authorization: str = Header(default=""), s: Session = Depends(db)) -> tuple[StaffUser, StaffSession]:
@@ -211,6 +212,7 @@ def admin_router(db: Callable, staff: StaffService, dairy: DairyService, base_ur
               f"Sent renewal reminder ({len(ids)} {'dairy' if len(ids) == 1 else 'dairies'})", {"dairy_ids": ids}, _ip(request))
         s.commit()
         content.release_due(s)
+        wake_push()
         return {"ok": True, "count": len(ids)}
 
     # ---------- staff accounts ----------
@@ -435,6 +437,7 @@ def admin_router(db: Callable, staff: StaffService, dairy: DairyService, base_ur
               summary=f"\"{n.title_en}\" {when} · {n.audience_label}", ip=_ip(request))
         s.commit()
         content.release_due(s)
+        wake_push()
         return content.note_admin_dict(s.get(type(n), n.id), u.name)
 
     @r.post("/notifications/{note_id}/cancel")

@@ -326,6 +326,9 @@ class Notification(Base):
     seq: Mapped[int | None] = mapped_column(Integer, nullable=True)  # the id apps see; set when it becomes visible
     recipient_count: Mapped[int] = mapped_column(Integer, default=0)
     created_by: Mapped[int | None] = mapped_column(ForeignKey("staff_users.id"), nullable=True)
+    # phone push: set when the push was sent (claimed), and how many phones Expo accepted it for
+    pushed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    push_count: Mapped[int] = mapped_column(Integer, default=0)
     __table_args__ = (
         CheckConstraint("category in ('announcement','update','subscription','alert','offer')", name="ck_notification_category"),
         Index("uq_notifications_seq", "seq", unique=True),
@@ -336,6 +339,19 @@ class NotificationTarget(Base):
     __tablename__ = "notification_targets"
     notification_id: Mapped[int] = mapped_column(ForeignKey("notifications.id"), primary_key=True)
     dairy_id: Mapped[int] = mapped_column(ForeignKey("dairies.id"), primary_key=True, index=True)
+
+
+class PushToken(Base):
+    """A phone's Expo push token. One row per phone; it follows whoever signed in on that phone last."""
+    __tablename__ = "push_tokens"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    token: Mapped[str] = mapped_column(String(200), unique=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    platform: Mapped[str] = mapped_column(String(10), default="android")
+    lang: Mapped[str] = mapped_column(String(5), default="en")
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 class Media(Base):
