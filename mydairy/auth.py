@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from .config import Settings
 from .errors import DomainError
 from .permissions import permissions_for
-from .schema import ROLE_ADMIN, OtpChallenge, RefreshSession, User, utcnow
+from .schema import ROLE_ADMIN, OtpChallenge, PushToken, RefreshSession, User, new_id, utcnow
 
 log = logging.getLogger("mydairy.auth")
 INDIAN_MOBILE = re.compile(r"^(?:\+?91|0)?([6-9]\d{9})$")
@@ -90,17 +90,31 @@ class AuthService:
             user = User(phone=ch.phone)
             s.add(user)
             s.flush()
+        # One profile, one session: signing in ends the account's sessions on every other phone (they are told why and
+        # keep their unsent entries until signed in again), and that phone stops getting this account's pushes.
+        self._end_sessions(s, user.id, "replaced")
+        s.execute(update(PushToken).where(PushToken.user_id == user.id).values(active=False))
         return self._issue(s, user)
 
     # ---- sessions ----
+    @staticmethod
+    def _end_sessions(s: Session, user_id: int, reason: str) -> None:
+        s.execute(update(RefreshSession).where(RefreshSession.user_id == user_id, RefreshSession.revoked.is_(False))
+                  .values(revoked=True, revoked_reason=reason))
+
+    @staticmethod
+    def _elsewhere() -> DomainError:
+        return DomainError("signed_in_elsewhere", "This account was signed in on another phone. Sign in again to use it here.", 401)
+
     def _issue(self, s: Session, user: User) -> dict:
         now = utcnow()
+        sid = new_id()
         access = jwt.encode(
             {"sub": str(user.id), "role": user.role, "type": "access", "iat": now, "exp": now + timedelta(minutes=self.cfg.access_minutes),
-             "jti": secrets.token_hex(8)},
+             "jti": secrets.token_hex(8), "sid": sid},
             self.cfg.jwt_secret, algorithm="HS256")
         refresh = secrets.token_urlsafe(48)
-        s.add(RefreshSession(user_id=user.id, digest=self._digest(refresh), expires_at=now + timedelta(days=self.cfg.refresh_days)))
+        s.add(RefreshSession(id=sid, user_id=user.id, digest=self._digest(refresh), expires_at=now + timedelta(days=self.cfg.refresh_days)))
         s.commit()
         return {"access_token": access, "refresh_token": refresh, "token_type": "bearer",
                 "expires_in": self.cfg.access_minutes * 60, "user": user_dict(user)}
@@ -111,22 +125,26 @@ class AuthService:
         if not row or row.expires_at < utcnow():
             raise bad
         if row.revoked:
-            # Reuse of a rotated token: treat as theft and end every session of this user.
-            s.execute(update(RefreshSession).where(RefreshSession.user_id == row.user_id).values(revoked=True))
-            s.commit()
+            if row.revoked_reason == "replaced":
+                raise self._elsewhere()
+            if row.revoked_reason in ("rotated", ""):
+                # Reuse of a rotated token: treat as theft and end every session of this user.
+                self._end_sessions(s, row.user_id, "reuse")
+                s.commit()
             raise bad
         user = s.get(User, row.user_id)
         if not user or not user.active:
             raise bad
-        row.revoked = True
+        row.revoked, row.revoked_reason = True, "rotated"
         return self._issue(s, user)
 
     def logout(self, s: Session, refresh_token: str) -> None:
-        s.execute(update(RefreshSession).where(RefreshSession.digest == self._digest(refresh_token or "")).values(revoked=True))
+        s.execute(update(RefreshSession).where(RefreshSession.digest == self._digest(refresh_token or ""), RefreshSession.revoked.is_(False))
+                  .values(revoked=True, revoked_reason="logout"))
         s.commit()
 
     def logout_all(self, s: Session, user: User) -> None:
-        s.execute(update(RefreshSession).where(RefreshSession.user_id == user.id).values(revoked=True))
+        self._end_sessions(s, user.id, "logout_all")
         s.commit()
 
     def user_from_access(self, s: Session, token: str) -> User:
@@ -136,10 +154,16 @@ class AuthService:
             if p.get("type") != "access":
                 raise bad
             user = s.get(User, int(p["sub"]))
+            sid = p.get("sid")
         except (jwt.InvalidTokenError, KeyError, ValueError):
             raise bad
         if not user or not user.active:
             raise bad
+        if sid:  # tokens from before sessions were checked carry no sid; they expire within ACCESS_TOKEN_MINUTES
+            row = s.get(RefreshSession, str(sid))
+            # "rotated" is fine: the phone refreshed and this access token is still within its lifetime
+            if not row or row.user_id != user.id or (row.revoked and row.revoked_reason != "rotated"):
+                raise self._elsewhere() if row is not None and row.revoked_reason == "replaced" else bad
         return user
 
 

@@ -59,6 +59,38 @@ class TestAuth:
         assert client.post(P + "/auth/refresh", json={"refresh_token": t["refresh_token"]}).status_code == 401
         assert client.post(P + "/auth/refresh", json={"refresh_token": r1.json()["refresh_token"]}).status_code == 401
 
+    def test_one_profile_one_session(self, client):
+        old = login(client)
+        old_api = Api(client, old["access_token"])
+        assert old_api.get("/me").status_code == 200
+        assert old_api.post("/push/token", {"token": "ExponentPushToken[oldphone0000000000]"}).status_code == 200
+
+        new = login(client)  # the same number signs in on another phone
+        new_api = Api(client, new["access_token"])
+        # the old phone is out at once (not when its access token runs out) and is told why
+        r = old_api.get("/me")
+        assert r.status_code == 401 and r.json()["error"]["code"] == "signed_in_elsewhere"
+        r = client.post(P + "/auth/refresh", json={"refresh_token": old["refresh_token"]})
+        assert r.status_code == 401 and r.json()["error"]["code"] == "signed_in_elsewhere"
+        # ...and that refresh attempt is not mistaken for token theft: the new phone keeps working
+        assert new_api.get("/me").status_code == 200
+        r = client.post(P + "/auth/refresh", json={"refresh_token": new["refresh_token"]})
+        assert r.status_code == 200
+        assert Api(client, r.json()["access_token"]).get("/me").status_code == 200
+        # the old phone no longer gets this account's pushes
+        from mydairy.schema import PushToken
+        with client.app_ref.state.session_factory() as s:
+            assert s.query(PushToken).filter_by(token="ExponentPushToken[oldphone0000000000]").one().active is False
+
+    def test_refreshed_access_token_still_valid_and_logout_ends_it(self, client):
+        t = login(client)
+        r = client.post(P + "/auth/refresh", json={"refresh_token": t["refresh_token"]}).json()
+        assert Api(client, t["access_token"]).get("/me").status_code == 200  # still within its lifetime after a refresh
+        api = Api(client, r["access_token"])
+        assert client.post(P + "/auth/logout", json={"refresh_token": r["refresh_token"]}).status_code == 200
+        res = api.get("/me")
+        assert res.status_code == 401 and res.json()["error"]["code"] == "unauthorized"
+
 
 class TestSetup:
     def test_setup_required_then_once(self, client):

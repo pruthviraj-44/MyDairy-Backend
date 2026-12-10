@@ -771,7 +771,8 @@ class DairyService:
         if active.dairy_id is not None:
             raise DomainError("phone_in_use", "This number is already used by another dairy account", 409)
         active.active = False
-        s.execute(update(RefreshSession).where(RefreshSession.user_id == active.id).values(revoked=True))
+        s.execute(update(RefreshSession).where(RefreshSession.user_id == active.id, RefreshSession.revoked.is_(False))
+                  .values(revoked=True, revoked_reason="deactivated"))
         s.flush()
 
     def add_collector_to(self, s: Session, dairy_id: int, p: dict) -> User:
@@ -801,7 +802,8 @@ class DairyService:
                 u.active = True
             else:
                 u.active = False
-                s.execute(update(RefreshSession).where(RefreshSession.user_id == u.id).values(revoked=True))
+                s.execute(update(RefreshSession).where(RefreshSession.user_id == u.id, RefreshSession.revoked.is_(False))
+                          .values(revoked=True, revoked_reason="deactivated"))
         s.flush()
         return u
 
