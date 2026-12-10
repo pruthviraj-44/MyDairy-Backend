@@ -196,6 +196,18 @@ def create_app(settings: Settings | None = None, migrate: bool = True, otp_sende
     def subscription(user: User = Depends(current_user), s: Session = Depends(db)):
         return dairy.subscription(s, user)
 
+    @r.get("/plans")
+    def plans(user: User = Depends(current_user), s: Session = Depends(db)):
+        return dairy.plans(s, user)
+
+    @r.get("/subscription/payments")
+    def subscription_payments(user: User = Depends(current_user), s: Session = Depends(db)):
+        return dairy.subscription_payments(s, user)
+
+    @r.post("/subscription/payments")
+    def request_payment(body: dict[str, Any], user: User = Depends(current_user), s: Session = Depends(db)):
+        return dairy.request_payment(s, user, body)
+
     @r.get("/dairy/collectors")
     def list_collectors(user: User = Depends(current_user), s: Session = Depends(db)):
         return dairy.list_collectors(s, user)

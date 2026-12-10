@@ -719,6 +719,21 @@ class DairyService:
         s.commit()
         return out
 
+    def plans(self, s: Session, user: User) -> dict:
+        _need(user, P_SETTINGS_MANAGE)
+        _dairy_id(user)
+        return {"items": billing.owner_plans(s)}
+
+    def subscription_payments(self, s: Session, user: User) -> dict:
+        _need(user, P_SETTINGS_MANAGE)
+        return {"items": billing.owner_payments(s, _dairy_id(user))}
+
+    def request_payment(self, s: Session, user: User, p: dict) -> dict:
+        _need(user, P_SETTINGS_MANAGE)
+        pay = billing.request_payment(s, _dairy_id(user), p)
+        s.commit()
+        return billing.owner_payment_dict(pay)
+
     def _collector(self, s: Session, dairy_id: int, collector_id: int) -> User:
         u = s.get(User, collector_id)
         if not u or u.dairy_id != dairy_id or u.role != ROLE_COLLECTOR:

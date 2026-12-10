@@ -323,3 +323,51 @@ def test_removed_collector_signing_in_starts_fresh(client, admin):
     admin.patch(f"/dairy/collectors/{amol['id']}", {"active": False})
     tok = login(client, "9123456780")
     assert "access_token" in tok and tok["user"]["dairy_id"] is None  # not locked out of MyDairy
+
+
+# ---------- the owner's plan picker and UPI payments sent from the app ----------
+def test_owner_sees_buyable_plans_only(admin, collector, db):
+    pro = make_plan(db, code="pro", name_en="Pro", price_monthly=499, price_yearly=4990, description_en="For big dairies")
+    make_plan(db, code="hidden", visible=False)
+    make_plan(db, code="free", price_monthly=0, price_yearly=0)
+    items = admin.get("/plans").json()["items"]
+    assert [p["code"] for p in items] == ["pro"]  # not the trial, hidden or free plans
+    assert items[0]["price_yearly"] == 4990 and items[0]["description_en"] == "For big dairies" and items[0]["id"] == pro.id
+    assert collector.get("/plans").status_code == 403
+    assert collector.get("/subscription/payments").status_code == 403
+
+
+def test_owner_sends_upi_reference_then_staff_confirm(admin, collector, db):
+    pro = make_plan(db, code="pro", price_monthly=499, price_yearly=4990)
+    before = db.get(Subscription, 1).ends_on
+    r = admin.post("/subscription/payments", {"plan_id": pro.id, "months": 12, "reference": " 6341 9820 4512 "})
+    assert r.status_code == 200, r.text
+    pay = r.json()
+    assert pay["status"] == "pending" and pay["amount"] == 4990 and pay["reference"] == "634198204512" and pay["method"] == "upi"
+    assert "note" not in pay and db.get(Subscription, 1).ends_on == before  # nothing changes until staff check it
+
+    again = admin.post("/subscription/payments", {"plan_id": pro.id, "months": 1, "reference": "999999999999"})
+    assert again.status_code == 409 and again.json()["error"]["code"] == "payment_pending"
+    assert collector.post("/subscription/payments", {"plan_id": pro.id, "months": 1, "reference": "888888888888"}).status_code == 403
+
+    billing.mark_paid(db, pay["id"])
+    db.commit()
+    listed = admin.get("/subscription/payments").json()["items"]
+    assert len(listed) == 1 and listed[0]["status"] == "paid" and listed[0]["paid_at"]
+    assert admin.get("/subscription").json()["plan"]["code"] == "pro"
+
+    dup = admin.post("/subscription/payments", {"plan_id": pro.id, "months": 1, "reference": "634198204512"})
+    assert dup.status_code == 409 and dup.json()["error"]["code"] == "reference_used"
+
+
+def test_owner_payment_validation(admin, db):
+    pro = make_plan(db, code="pro", price_monthly=499, price_yearly=0)
+    cases = [({"plan_id": 1, "months": 1, "reference": "123456789012"}, "plan_not_found"),  # the free trial
+             ({"plan_id": pro.id, "months": 3, "reference": "123456789012"}, "invalid_months"),
+             ({"plan_id": pro.id, "months": 12, "reference": "123456789012"}, "plan_not_found"),  # no yearly price
+             ({"plan_id": pro.id, "months": 1, "reference": "12-34"}, "invalid_reference"),
+             ({"plan_id": pro.id, "months": 1}, "invalid_reference")]
+    for body, code in cases:
+        r = admin.post("/subscription/payments", body)
+        assert r.status_code >= 400 and r.json()["error"]["code"] == code, (body, r.text)
+    assert admin.get("/subscription/payments").json()["items"] == []

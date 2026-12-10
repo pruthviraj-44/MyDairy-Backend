@@ -438,6 +438,66 @@ def list_payments(s: Session, *, status: str = "", method: str = "", dairy_id: i
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 
 
+# ---------- the owner's side (app) ----------
+APP_PAYMENT_NOTE = "Sent from the app: check the UPI reference before marking paid."
+OWNER_MONTHS = (1, 12)
+
+
+def _buyable(p: Plan) -> bool:
+    return p.visible and p.archived_at is None and not p.is_default_trial and (p.price_monthly_paise > 0 or p.price_yearly_paise > 0)
+
+
+def owner_plan_dict(p: Plan) -> dict:
+    """A plan as the app's plan picker shows it: limits, features, descriptions and list prices (rupees)."""
+    return {**plan_dict(p, full=False), "description_en": p.description_en, "description_mr": p.description_mr, "color": p.color,
+            "price_monthly": p.price_monthly_paise / 100, "price_yearly": p.price_yearly_paise / 100}
+
+
+def owner_plans(s: Session) -> list[dict]:
+    """Plans a dairy owner can buy: visible, not archived, not the free trial, with a price."""
+    rows = s.scalars(select(Plan).order_by(Plan.sort, Plan.id)).all()
+    return [owner_plan_dict(p) for p in rows if _buyable(p)]
+
+
+def owner_payment_dict(p: Payment) -> dict:
+    """A payment as the dairy owner sees it (no staff notes or gateway data)."""
+    return {"id": p.id, "receipt_no": p.receipt_no, "plan_id": p.plan_id, "plan_name": p.plan_name, "amount": p.amount_paise / 100,
+            "months": p.months, "period_start": p.period_start.isoformat(), "period_end": p.period_end.isoformat(),
+            "method": p.method, "status": p.status, "reference": p.reference,
+            "paid_at": p.paid_at.isoformat() + "Z" if p.paid_at else None, "created_at": p.created_at.isoformat() + "Z"}
+
+
+def owner_payments(s: Session, dairy_id: int, limit: int = 100) -> list[dict]:
+    rows = s.scalars(select(Payment).where(Payment.dairy_id == dairy_id)
+                     .order_by(Payment.created_at.desc(), Payment.id.desc()).limit(limit)).all()
+    return [owner_payment_dict(p) for p in rows]
+
+
+def request_payment(s: Session, dairy_id: int, data: dict) -> Payment:
+    """The owner paid the company by UPI and sends the UPI reference (UTR) from the app. It is recorded as a pending
+    payment at the plan's list price; staff check the bank statement and mark it paid (that extends the plan) or failed.
+    One pending payment per dairy at a time, and a reference can be sent only once."""
+    plan = s.get(Plan, _int(data.get("plan_id"), "Plan", 1, 10**9))
+    if not plan or not _buyable(plan):
+        raise DomainError("plan_not_found", "Choose an available plan", 404)
+    months = _int(data.get("months"), "Duration", 1, 36)
+    if months not in OWNER_MONTHS:
+        raise DomainError("invalid_months", "Choose 1 month or 1 year", 422)
+    price = plan.price_yearly_paise if months == 12 else plan.price_monthly_paise
+    if price <= 0:
+        raise DomainError("plan_not_found", "This plan cannot be bought for that period", 404)
+    ref = "".join(str(data.get("reference") or "").split()).upper()
+    if not (6 <= len(ref) <= 30) or not ref.isalnum():
+        raise DomainError("invalid_reference", "Enter the UPI reference number (UTR) from your payment app", 422)
+    if s.scalar(select(Payment.id).where(Payment.dairy_id == dairy_id, Payment.status == "pending").limit(1)):
+        raise DomainError("payment_pending", "A payment is already waiting to be checked. MyDairy will confirm it soon.", 409)
+    if s.scalar(select(Payment.id).where(func.upper(Payment.reference) == ref, Payment.status.in_(("pending", "paid"))).limit(1)):
+        raise DomainError("reference_used", "This UPI reference was already sent", 409)
+    pay = record_payment(s, dairy_id, {"plan_id": plan.id, "months": months, "amount": price / 100, "method": "upi",
+                                       "status": "pending", "reference": ref, "note": APP_PAYMENT_NOTE})
+    return pay
+
+
 # ---------- staff actions on a dairy's subscription ----------
 def _reason(v, field: str = "Reason") -> str:
     return _str(v, field, 300, required=True)
