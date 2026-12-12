@@ -84,3 +84,57 @@ def test_collector_cannot_see_or_write_feed_and_bills(admin, collector):
     assert r["error"]["code"] == "forbidden"
     p = _pull(collector)
     assert p["feed_products"] == [] and p["feed_issues"] == [] and p["bills"] == []
+
+
+def _bill(api, cid, start, end):
+    bid = uid()
+    return bid, api.op("bill.create", {"id": bid, "customer_id": cid, "start": start, "end": end})
+
+
+def test_bills_never_overlap_for_a_farmer(admin):
+    c = add_customer(admin)
+    other = add_customer(admin, "Suresh")
+    _, r = _bill(admin, c["id"], "2025-01-01", "2025-01-10")
+    assert r["status"] == "applied" and r["data"]["bill"]["voided"] is False
+    for start, end in [("2025-01-05", "2025-01-15"), ("2024-12-25", "2025-01-01"), ("2025-01-03", "2025-01-04"), ("2024-12-01", "2025-02-01")]:
+        clash = _bill(admin, c["id"], start, end)[1]
+        assert clash["status"] == "rejected" and clash["error"]["code"] == "bill_overlaps", (start, end, clash)
+    # the next period, and the same dates for another farmer, are fine
+    assert _bill(admin, c["id"], "2025-01-11", "2025-01-20")[1]["status"] == "applied"
+    assert _bill(admin, other["id"], "2025-01-05", "2025-01-15")[1]["status"] == "applied"
+    bad = _bill(admin, c["id"], "2025-02-10", "2025-02-01")[1]
+    assert bad["error"]["code"] == "invalid_period"
+
+
+def test_cancel_bill_frees_its_dates_unless_paid(admin):
+    c = add_customer(admin)
+    bid, _ = _bill(admin, c["id"], "2025-01-01", "2025-01-10")
+    v = admin.op("bill.void", {"id": bid})
+    assert v["status"] == "applied" and v["data"]["bill"]["voided"] is True
+    assert admin.op("bill.void", {"id": bid})["status"] == "applied"  # already cancelled: no error
+    late = admin.op("ledger.payment", {"id": uid(), "customer_id": c["id"], "amount": 10, "date": "2025-01-11", "kind": "bill", "bill_id": bid})
+    assert late["error"]["code"] == "bill_voided"
+    # the cancelled bill no longer blocks the same dates (and a corrected period)
+    again, r = _bill(admin, c["id"], "2025-01-01", "2025-01-10")
+    assert r["status"] == "applied"
+    pay = admin.op("ledger.payment", {"id": uid(), "customer_id": c["id"], "amount": 50, "date": "2025-01-11", "kind": "bill", "bill_id": again})
+    assert pay["status"] == "applied"
+    refused = admin.op("bill.void", {"id": again})
+    assert refused["error"]["code"] == "bill_has_payments"
+    bills = {b["id"]: b for b in _pull(admin)["bills"]}
+    assert bills[bid]["voided"] is True and bills[again]["voided"] is False
+
+
+def test_bill_cycle_set_by_owner(admin, collector):
+    assert _pull(admin)["dairy"]["bill_cycle"] == {"kind": "days", "starts": [1, 11, 21]}  # default: 10-day cycle
+    r = admin.op("bill.cycle.save", {"cycle": {"kind": "days", "starts": [16, 1]}})
+    assert r["status"] == "applied" and r["data"]["bill_cycle"] == {"kind": "days", "starts": [1, 16]}
+    assert _pull(admin)["dairy"]["bill_cycle"] == {"kind": "days", "starts": [1, 16]}
+    assert admin.get("/dairy").json()["bill_cycle"] == {"kind": "days", "starts": [1, 16]}
+    r = admin.op("bill.cycle.save", {"cycle": {"kind": "weekly", "weekday": 0}})
+    assert r["data"]["bill_cycle"] == {"kind": "weekly", "weekday": 0}
+    for bad in [{"kind": "days", "starts": []}, {"kind": "days", "starts": [1, 29]}, {"kind": "days", "starts": [1, 1]},
+                {"kind": "days", "starts": [True]}, {"kind": "weekly", "weekday": 7}, {"kind": "yearly"}, None]:
+        r = admin.op("bill.cycle.save", {"cycle": bad})
+        assert r["status"] == "rejected" and r["error"]["code"] == "invalid_bill_cycle", bad
+    assert collector.op("bill.cycle.save", {"cycle": {"kind": "days", "starts": [1]}})["error"]["code"] == "forbidden"

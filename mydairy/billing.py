@@ -27,8 +27,9 @@ EXPIRING_DAYS = 7
 LATE_SYNC_DAYS = 3  # a collection saved offline before read-only began is still accepted this long after
 MAX_PRICE_PAISE = 10_00_000_00  # ₹10 lakh
 # Still allowed when read-only: settling with farmers must never be blocked.
-READ_ONLY_ALLOWED = frozenset({"bill.create", "ledger.payment", "collection.receipt"})
-FEATURE_OPS = {"feed.product.save": "cattle_feed", "feed.issue": "cattle_feed", "bill.create": "bills"}
+READ_ONLY_ALLOWED = frozenset({"bill.create", "bill.void", "ledger.payment", "collection.receipt", "bonus.give"})
+FEATURE_OPS = {"feed.product.save": "cattle_feed", "feed.issue": "cattle_feed", "bill.create": "bills", "bill.void": "bills",
+               "bill.cycle.save": "bills"}
 
 
 def today() -> date:

@@ -199,3 +199,32 @@ def test_settings_and_receipt(client, boss, admin):
     assert summary["collected_this_month"] == 599
     assert "MD-2026-0001" in boss.get("/payments/export.csv").text
     assert "settings.updated" in boss.get("/activity/export.csv").text or "Updated company settings" in boss.get("/activity/export.csv").text
+
+
+def test_ad_links_open_app_screens_with_params(client, admin):
+    boss = ready(client, "anita@mydairy.in")
+    code = lambda r: r.json().get("error", {}).get("code")  # noqa: E731
+    ok = boss.post("/ads", {"title_en": "Pro yearly", "cta_label_en": "Buy", "cta_url": "mydairy://checkout?plan=2&months=12"})
+    assert ok.status_code == 200 and ok.json()["cta_url"] == "mydairy://checkout?plan=2&months=12"
+    assert boss.post("/ads", {"title_en": "Bills", "cta_url": "mydairy://bills?cycle=prev&generate=1"}).status_code == 200
+    assert code(boss.post("/ads", {"title_en": "x", "cta_url": "mydairy://admin-secret"})) == "invalid_url"
+    assert code(boss.post("/ads", {"title_en": "x", "cta_url": "mydairy://plans?plan=2"})) == "invalid_url"  # plans takes no params
+    assert code(boss.post("/ads", {"title_en": "x", "cta_url": "mydairy://checkout?plan"})) == "invalid_url"
+    assert code(boss.post("/ads", {"title_en": "x", "cta_url": "http://example.com"})) == "invalid_url"
+    note = boss.post("/notifications", {"title_en": "Feed day", "cta_label_en": "Give feed", "cta_url": "mydairy://feed?give=1"})
+    assert note.status_code == 200 and note.json()["cta_url"] == "mydairy://feed?give=1"
+
+
+def test_links_can_fill_forms_with_checked_values(client, admin):
+    boss = ready(client, "anita@mydairy.in")
+    code = lambda r: r.json().get("error", {}).get("code")  # noqa: E731
+    good = ["mydairy://feed?add=1&name=Godrej%20Feed&category=feed&unit=bag&price=1350",
+            "mydairy://rates?milk=buffalo&basePrice=52.5&baseFat=6.0&baseSnf=9",
+            "mydairy://bill-settings?cycle=15", "mydairy://call?phone=9876543210",
+            "mydairy://whatsapp?phone=919876543210&text=Hello%20MyDairy"]
+    for url in good:
+        assert boss.post("/notifications", {"title_en": "x", "cta_label_en": "Open", "cta_url": url}).status_code == 200, url
+    bad = ["mydairy://feed?unit=tonne", "mydairy://rates?basePrice=abc", "mydairy://bill-settings?cycle=prev",
+           "mydairy://bills?cycle=15", "mydairy://call", "mydairy://call?phone=12", "mydairy://checkout?months=6"]
+    for url in bad:
+        assert code(boss.post("/notifications", {"title_en": "x", "cta_label_en": "Open", "cta_url": url})) == "invalid_url", url

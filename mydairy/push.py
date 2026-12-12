@@ -27,6 +27,8 @@ log = logging.getLogger("mydairy.push")
 EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send"
 BATCH = 100  # Expo accepts at most 100 messages per request
 CHANNEL = "announcements"  # Android notification channel the app creates
+# categories a phone may turn off for phone notifications; alerts always come through
+MUTABLE = ("announcement", "update", "subscription", "offer")
 TOKEN_RE = re.compile(r"^(ExponentPushToken|ExpoPushToken)\[[A-Za-z0-9_\-]{10,180}\]$")
 
 Sender = Callable[[list[dict]], list[dict]]  # messages -> one ticket per message, in order
@@ -46,12 +48,16 @@ def register(s: Session, user: User, data: dict) -> dict:
         raise DomainError("invalid_push_token", "Not an Expo push token", 422)
     platform = data.get("platform") if data.get("platform") in ("android", "ios") else "android"
     lang = data.get("lang") if data.get("lang") in ("en", "mr") else "en"
+    muted = data.get("muted") or []
+    muted = ",".join(c for c in MUTABLE if isinstance(muted, list) and c in muted)
     row = s.scalar(select(PushToken).where(PushToken.token == token))
     if not row:
         row = PushToken(token=token, created_at=utcnow())
         s.add(row)
     # a phone belongs to whoever signed in on it last
     row.user_id, row.platform, row.lang, row.active, row.updated_at = user.id, platform, lang, True, utcnow()
+    if "muted" in data:  # older apps do not send it: keep what the phone chose before
+        row.muted = muted
     s.commit()
     return {"ok": True}
 
@@ -72,7 +78,8 @@ def _tokens_for(s: Session, n: Notification) -> list[PushToken]:
             q = q.where(User.dairy_id == n.dairy_id)
     else:
         q = q.where(User.dairy_id.in_(select(NotificationTarget.dairy_id).where(NotificationTarget.notification_id == n.id)))
-    return list(s.scalars(q).all())
+    # the owner may turn categories off per phone; the notice still reaches the app's list
+    return [t for t in s.scalars(q).all() if n.category not in (t.muted or "").split(",")]
 
 
 def _message(n: Notification, t: PushToken) -> dict:

@@ -124,3 +124,33 @@ def test_send_failure_does_not_break_or_retry(client, boss, admin):
     fake = FakeExpo()
     deliver(client, fake)
     assert fake.sent == []
+
+
+def test_phone_can_turn_categories_off_but_not_alerts(client, boss, admin, second):
+    admin.post("/push/token", {"token": TOKEN_A, "platform": "android", "lang": "en", "muted": ["offer", "alert", "junk"]})
+    register(second, TOKEN_B)
+    deliver(client, FakeExpo())
+    boss.post("/notifications", {"title_en": "Feed offer", "category": "offer", "audience": "all"})
+    fake = FakeExpo()
+    deliver(client, fake)
+    assert {m["to"] for m in fake.sent} == {TOKEN_B}  # turned off on A
+    boss.post("/notifications", {"title_en": "Server down tonight", "category": "alert", "audience": "all"})
+    fake = FakeExpo()
+    deliver(client, fake)
+    assert {m["to"] for m in fake.sent} == {TOKEN_A, TOKEN_B}  # alerts cannot be turned off
+    register(admin, TOKEN_A)  # an older app without "muted" keeps the choice
+    with client.app_ref.state.session_factory() as s:
+        assert s.query(PushToken).filter_by(token=TOKEN_A).one().muted == "offer"
+
+
+def test_notification_button_is_checked_and_reaches_the_app(client, boss, admin):
+    bad = boss.post("/notifications", {"title_en": "x", "cta_label_en": "Open", "cta_url": "http://evil.example"})
+    assert bad.json()["error"]["code"] == "invalid_url"
+    assert boss.post("/notifications", {"title_en": "x", "cta_url": "mydairy://nowhere", "cta_label_en": "Go"}).json()["error"]["code"] == "invalid_url"
+    assert boss.post("/notifications", {"title_en": "x", "cta_url": "https://example.com"}).json()["error"]["code"] == "required"
+    assert boss.post("/notifications", {"title_en": "x", "cta_label_en": "Go"}).json()["error"]["code"] == "required"
+    ok = boss.post("/notifications", {"title_en": "Renew", "category": "subscription", "cta_label_en": "Renew now",
+                                      "cta_label_mr": "नूतनीकरण", "cta_url": "mydairy://subscription"})
+    assert ok.status_code == 200
+    mine = [n for n in admin.get("/content").json()["notifications"] if n["title_en"] == "Renew"][0]
+    assert mine["cta_url"] == "mydairy://subscription" and mine["cta_label_mr"] == "नूतनीकरण"

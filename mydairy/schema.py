@@ -51,6 +51,7 @@ class Dairy(Base):
     village_name: Mapped[str] = mapped_column(String(160))
     village_name_mr: Mapped[str] = mapped_column(String(160), default="")
     name_changed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    bill_cycle: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON, see bill_cycle.py; NULL = 10-day cycle
     rev: Mapped[int] = mapped_column(BigInteger, default=0)  # per-dairy change counter used by sync
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
@@ -252,7 +253,8 @@ class FeedIssue(Base):
 
 
 class Bill(Base):
-    """A farmer's bill for one period. Amounts are worked out from the ledger; payments link to it by ref_id."""
+    """A farmer's bill for one period. Amounts are worked out from the ledger; payments link to it by ref_id.
+    A farmer's live (not cancelled) bills never overlap, so no milk or payment is billed twice."""
     __tablename__ = "bills"
     id: Mapped[str] = mapped_column(String(36), primary_key=True)  # device-generated
     dairy_id: Mapped[int] = mapped_column(ForeignKey("dairies.id"))
@@ -261,11 +263,64 @@ class Bill(Base):
     end_date: Mapped[date] = mapped_column(Date)
     created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    voided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # cancelled (only while nothing was paid on it)
+    voided_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     rev: Mapped[int] = mapped_column(BigInteger, default=0)
     __table_args__ = (
-        UniqueConstraint("customer_id", "start_date", "end_date", name="uq_bill_customer_period"),
+        Index("ix_bills_customer_period", "customer_id", "start_date", "end_date"),
         CheckConstraint("end_date >= start_date", name="ck_bill_period"),
         Index("ix_bills_dairy_rev", "dairy_id", "rev"),
+    )
+
+
+KAPAT_KINDS = ("per_litre", "percent")  # ₹ per litre of milk, or % of the milk amount
+KAPAT_TYPES = ("kapat", "kapat_void", "bonus")
+
+
+class KapatRate(Base):
+    """The owner's private kapat rate from a date on (one rate for every farmer). Rows are never changed: a new rate is a
+    new row, so kapat already worked out keeps the rate it was made with. value 0 = kapat off from that date."""
+    __tablename__ = "kapat_rates"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)  # device-generated
+    dairy_id: Mapped[int] = mapped_column(ForeignKey("dairies.id"))
+    kind: Mapped[str] = mapped_column(String(10))
+    value: Mapped[int] = mapped_column(Integer)  # per_litre: paise per litre; percent: hundredths of a per cent (100 = 1%)
+    from_date: Mapped[date] = mapped_column(Date)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    rev: Mapped[int] = mapped_column(BigInteger, default=0)
+    __table_args__ = (
+        CheckConstraint("kind in ('per_litre','percent')", name="ck_kapat_rate_kind"),
+        CheckConstraint("value >= 0", name="ck_kapat_rate_value"),
+        Index("ix_kapat_rates_dairy_from", "dairy_id", "from_date"),
+        Index("ix_kapat_rates_dairy_rev", "dairy_id", "rev"),
+    )
+
+
+class KapatEntry(Base):
+    """A farmer's private bonus balance, kept apart from the customer ledger and never shown to farmers or Milk Collectors.
+    kapat = set aside from a collection (+), kapat_void = taken back when that collection is deleted (−), bonus = paid out (−)."""
+    __tablename__ = "kapat_entries"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    dairy_id: Mapped[int] = mapped_column(ForeignKey("dairies.id"))
+    customer_id: Mapped[str] = mapped_column(ForeignKey("customers.id"))
+    type: Mapped[str] = mapped_column(String(12))
+    amount_paise: Mapped[int] = mapped_column(BigInteger)  # signed
+    collection_id: Mapped[str | None] = mapped_column(ForeignKey("collections.id"), nullable=True)
+    qty: Mapped[float] = mapped_column(Float, default=0)  # litres the kapat came from (0 for a bonus)
+    rate_kind: Mapped[str] = mapped_column(String(10), default="")  # the rate used, kept so an edited collection is
+    rate_value: Mapped[int] = mapped_column(Integer, default=0)     # worked out again at its own rate, not today's
+    note: Mapped[str] = mapped_column(String(120), default="")
+    txn_date: Mapped[date] = mapped_column(Date)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    client_created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    rev: Mapped[int] = mapped_column(BigInteger, default=0)
+    __table_args__ = (
+        CheckConstraint("type in ('kapat','kapat_void','bonus')", name="ck_kapat_type"),
+        UniqueConstraint("collection_id", "type", name="uq_kapat_collection_type"),
+        Index("ix_kapat_dairy_rev", "dairy_id", "rev"),
+        Index("ix_kapat_customer", "customer_id", "txn_date"),
     )
 
 
@@ -331,6 +386,10 @@ class Notification(Base):
     # phone push: set when the push was sent (claimed), and how many phones Expo accepted it for
     pushed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     push_count: Mapped[int] = mapped_column(Integer, default=0)
+    # optional action button: https:// link, or mydairy://<screen> for a screen in the app
+    cta_label_en: Mapped[str] = mapped_column(String(40), default="")
+    cta_label_mr: Mapped[str] = mapped_column(String(40), default="")
+    cta_url: Mapped[str] = mapped_column(String(500), default="")
     __table_args__ = (
         CheckConstraint("category in ('announcement','update','subscription','alert','offer')", name="ck_notification_category"),
         Index("uq_notifications_seq", "seq", unique=True),
@@ -352,6 +411,8 @@ class PushToken(Base):
     platform: Mapped[str] = mapped_column(String(10), default="android")
     lang: Mapped[str] = mapped_column(String(5), default="en")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # notification categories the owner turned off on this phone, comma separated (alerts cannot be turned off)
+    muted: Mapped[str] = mapped_column(String(100), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 

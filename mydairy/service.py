@@ -13,25 +13,27 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import billing
+from . import bill_cycle, billing
 from .auth import normalize_phone
 from .errors import DomainError
 from .locations import STATE, LocationService
 from .permissions import (
     P_BALANCES_MODIFY, P_BALANCES_VIEW, P_COLLECTIONS_CREATE, P_COLLECTIONS_DELETE, P_COLLECTIONS_EDIT, P_COLLECTIONS_VIEW_ALL,
-    P_CUSTOMERS_MANAGE, P_EMPLOYEES_MANAGE, P_RATES_MANAGE, P_SETTINGS_MANAGE, can,
+    P_CUSTOMERS_MANAGE, P_EMPLOYEES_MANAGE, P_KAPAT_MANAGE, P_RATES_MANAGE, P_SETTINGS_MANAGE, can,
 )
 from .rate_engine import RateConfig, RateEngine
 from .schema import (
-    FARMER_TYPES, FEED_CATEGORIES, FEED_SETTLEMENTS, FEED_UNITS, MILK_TYPES, PAY_METHODS, RECEIPT_CHANNELS, ROLE_ADMIN, ROLE_COLLECTOR,
-    SHIFTS, Bill, Collection, Customer, Dairy, FeedIssue, FeedProduct, LedgerEntry, ProcessedOp, RateConfigRow, RefreshSession, User,
-    new_id, utcnow,
+    FARMER_TYPES, FEED_CATEGORIES, FEED_SETTLEMENTS, FEED_UNITS, KAPAT_KINDS, MILK_TYPES, PAY_METHODS, RECEIPT_CHANNELS, ROLE_ADMIN,
+    ROLE_COLLECTOR, SHIFTS, Bill, Collection, Customer, Dairy, FeedIssue, FeedProduct, KapatEntry, KapatRate, LedgerEntry, ProcessedOp,
+    RateConfigRow, RefreshSession, User, new_id, utcnow,
 )
 
 log = logging.getLogger("mydairy.service")
 NAME_CHANGE_DAYS = 30
 MAX_QTY = 5000.0
 MAX_AMOUNT_PAISE = 10_00_00_000  # ₹1 crore per manual transaction
+MAX_KAPAT = {"per_litre": 50_00, "percent": 50_00}  # at most ₹50 per litre, or 50% of the milk amount
+MAX_BONUS_ITEMS = 5000
 
 
 # ---------- helpers ----------
@@ -116,6 +118,7 @@ def dairy_dict(d: Dairy) -> dict:
         "taluka_code": d.taluka_code, "taluka_name": d.taluka_name,
         "village_code": d.village_code, "village_name": d.village_name, "village_name_mr": d.village_name_mr,
         "name_change_allowed_at": _iso(next_change) if next_change and next_change > utcnow() else None,
+        "bill_cycle": bill_cycle.load(d.bill_cycle),
         "created_at": _iso(d.created_at),
     }
 
@@ -159,7 +162,22 @@ def feed_issue_dict(f: FeedIssue) -> dict:
 
 def bill_dict(b: Bill) -> dict:
     return {"id": b.id, "customer_id": b.customer_id, "start": b.start_date.isoformat(), "end": b.end_date.isoformat(),
-            "created_at": _iso(b.created_at), "rev": b.rev}
+            "created_at": _iso(b.created_at), "voided": b.voided_at is not None, "rev": b.rev}
+
+
+def kapat_rate_dict(r: KapatRate) -> dict:
+    return {"id": r.id, "kind": r.kind, "value": r.value / 100, "from": r.from_date.isoformat(), "created_at": _iso(r.created_at), "rev": r.rev}
+
+
+def kapat_entry_dict(e: KapatEntry) -> dict:
+    return {"id": e.id, "customer_id": e.customer_id, "type": e.type, "amount": e.amount_paise / 100, "collection_id": e.collection_id,
+            "qty": e.qty, "rate_kind": e.rate_kind, "rate_value": e.rate_value / 100, "note": e.note, "date": e.txn_date.isoformat(),
+            "created_at": _iso(e.created_at), "rev": e.rev}
+
+
+def _kapat_paise(kind: str, value: int, qty: float, amount_paise: int) -> int:
+    """Kapat for one collection: value is paise per litre, or hundredths of a per cent of the milk amount."""
+    return round(qty * value) if kind == "per_litre" else round(amount_paise * value / 10000)
 
 
 def _category(v) -> str | None:
@@ -357,6 +375,7 @@ class DairyService:
         s.flush()
         self._post(s, user, id=new_id(), customer_id=cust.id, type="collection", amount_paise=col.amount_paise,
                    txn_date=col.date, collection_id=col.id, client_created_at=when)
+        self._kapat_add(s, user, col)  # private: never part of the reply, which Milk Collectors receive too
         return self._with_balance(s, user, col)
 
     def _measure(self, s: Session, user: User, milk_type, qty, fat, snf) -> dict:
@@ -395,6 +414,11 @@ class DairyService:
             e.amount_paise = col.amount_paise
             e.reason = _text(p.get("reason"), "Reason", 300) or f"Edited (was ₹{old_amount / 100:.2f})"
             e.rev = _next_rev(s, user.dairy_id)
+        k = s.scalar(select(KapatEntry).where(KapatEntry.collection_id == col.id, KapatEntry.type == "kapat"))
+        if k:  # worked out again at the rate it was made with, never at today's rate
+            amount = _kapat_paise(k.rate_kind, k.rate_value, col.qty, col.amount_paise)
+            if (amount, k.qty) != (k.amount_paise, col.qty):
+                k.amount_paise, k.qty, k.rev = amount, col.qty, _next_rev(s, user.dairy_id)
         return self._with_balance(s, user, col)
 
     def _with_balance(self, s: Session, user: User, col: Collection) -> dict:
@@ -414,6 +438,11 @@ class DairyService:
             s.flush()
             self._post(s, user, id=new_id(), customer_id=col.customer_id, type="collection_void", amount_paise=-col.amount_paise,
                        txn_date=col.date, collection_id=col.id, reason=_text(p.get("reason"), "Reason", 300))
+            k = s.scalar(select(KapatEntry).where(KapatEntry.collection_id == col.id, KapatEntry.type == "kapat"))
+            if k:
+                s.add(KapatEntry(id=new_id(), dairy_id=col.dairy_id, customer_id=col.customer_id, type="kapat_void",
+                                 amount_paise=-k.amount_paise, collection_id=col.id, qty=k.qty, rate_kind=k.rate_kind,
+                                 rate_value=k.rate_value, txn_date=col.date, created_by=user.id, rev=_next_rev(s, user.dairy_id)))
         return self._with_balance(s, user, col)
 
     def _op_collection_receipt(self, s: Session, user: User, p: dict) -> dict:
@@ -459,6 +488,8 @@ class DairyService:
             bill = s.get(Bill, _uuid(p.get("bill_id"), "bill_id"))
             if not bill or bill.dairy_id != user.dairy_id or bill.customer_id != cust.id:
                 raise DomainError("bill_not_found", "Bill not found", 404)
+            if bill.voided_at:
+                raise DomainError("bill_voided", "This bill was cancelled", 409)
             ref_id = bill.id
         e = self._post(s, user, id=_uuid(p.get("id")), customer_id=cust.id, type="payment", amount_paise=-_paise(p.get("amount")),
                        txn_date=_date(p.get("date")), reason=_text(p.get("reason"), "Note", 300), client_created_at=_dt(p.get("client_created_at")),
@@ -532,7 +563,7 @@ class DairyService:
 
     # ---------- bills (Admin only) ----------
     def _op_bill_create(self, s: Session, user: User, p: dict) -> dict:
-        """Saves a farmer's bill for a period. The same farmer and period can be billed once."""
+        """Saves a farmer's bill for a period. A farmer's live bills may not overlap, so nothing is billed twice."""
         _need(user, P_BALANCES_MODIFY)
         bid = _uuid(p.get("id"))
         if s.get(Bill, bid):
@@ -542,16 +573,113 @@ class DairyService:
             start, end = date.fromisoformat(str(p.get("start"))), date.fromisoformat(str(p.get("end")))
         except ValueError:
             raise DomainError("invalid_date", "Bill dates must be YYYY-MM-DD", 422)
-        if start > utcnow().date() + timedelta(days=1) or (end - start).days > 92:
-            raise DomainError("invalid_period", "Choose a bill period that has started and is at most 3 months", 422)
         if end < start:
             raise DomainError("invalid_period", "The bill period ends before it starts", 422)
-        if s.scalar(select(Bill.id).where(Bill.customer_id == cust.id, Bill.start_date == start, Bill.end_date == end)):
+        if start > utcnow().date() + timedelta(days=1) or (end - start).days > 92:
+            raise DomainError("invalid_period", "Choose a bill period that has started and is at most 3 months", 422)
+        clash = s.scalars(select(Bill).where(Bill.customer_id == cust.id, Bill.voided_at.is_(None),
+                                             Bill.start_date <= end, Bill.end_date >= start).limit(1)).first()
+        if clash and (clash.start_date, clash.end_date) == (start, end):
             raise DomainError("bill_exists", "A bill for this farmer and period already exists", 409)
+        if clash:
+            raise DomainError("bill_overlaps", f"This farmer already has a bill for {clash.start_date.isoformat()} to "
+                                               f"{clash.end_date.isoformat()}, which overlaps these dates", 409)
         b = Bill(id=bid, dairy_id=user.dairy_id, customer_id=cust.id, start_date=start, end_date=end, created_by=user.id,
                  rev=_next_rev(s, user.dairy_id))
         s.add(b)
         return {"bill": bill_dict(b)}
+
+    def _op_bill_void(self, s: Session, user: User, p: dict) -> dict:
+        """Cancels a bill nothing was paid on (e.g. made for the wrong dates). It stays for history; its dates can be billed again."""
+        _need(user, P_BALANCES_MODIFY)
+        b = s.get(Bill, _uuid(p.get("id")))
+        if not b or b.dairy_id != user.dairy_id:
+            raise DomainError("bill_not_found", "Bill not found", 404)
+        if b.voided_at:
+            return {"bill": bill_dict(b)}
+        paid = s.scalar(select(func.count()).select_from(LedgerEntry).where(LedgerEntry.ref_id == b.id, LedgerEntry.kind == "bill"))
+        if paid:
+            raise DomainError("bill_has_payments", "A bill with payments cannot be cancelled", 409)
+        b.voided_at, b.voided_by, b.rev = utcnow(), user.id, _next_rev(s, user.dairy_id)
+        return {"bill": bill_dict(b)}
+
+    def _op_bill_cycle_save(self, s: Session, user: User, p: dict) -> dict:
+        """The owner's bill cycle (see bill_cycle.py). Bills already made keep their own dates."""
+        _need(user, P_SETTINGS_MANAGE)
+        cycle = bill_cycle.parse(p.get("cycle"))
+        d = s.get(Dairy, _dairy_id(user))
+        d.bill_cycle = json.dumps(cycle)
+        _next_rev(s, d.id)
+        return {"bill_cycle": cycle}
+
+    # ---------- private kapat and festival bonus (owner only) ----------
+    def _kapat_add(self, s: Session, user: User, col: Collection) -> None:
+        """Sets aside this collection's kapat at the rate in force on its date. Saved once and never changed by a later rate."""
+        rate = s.scalar(select(KapatRate).where(KapatRate.dairy_id == col.dairy_id, KapatRate.from_date <= col.date)
+                        .order_by(KapatRate.from_date.desc(), KapatRate.rev.desc()).limit(1))
+        if not rate or not rate.value:
+            return
+        amount = _kapat_paise(rate.kind, rate.value, col.qty, col.amount_paise)
+        if amount <= 0:
+            return
+        s.add(KapatEntry(id=new_id(), dairy_id=col.dairy_id, customer_id=col.customer_id, type="kapat", amount_paise=amount,
+                         collection_id=col.id, qty=col.qty, rate_kind=rate.kind, rate_value=rate.value, txn_date=col.date,
+                         created_by=user.id, client_created_at=col.client_created_at, rev=_next_rev(s, col.dairy_id)))
+
+    def bonus_balance(self, s: Session, customer_id: str) -> int:
+        return int(s.scalar(select(func.coalesce(func.sum(KapatEntry.amount_paise), 0)).where(KapatEntry.customer_id == customer_id)) or 0)
+
+    def _op_kapat_rate_save(self, s: Session, user: User, p: dict) -> dict:
+        """A new kapat rate from a date on. It cannot start before the day it was set, so kapat already saved never changes."""
+        _need(user, P_KAPAT_MANAGE)
+        rid = _uuid(p.get("id"))
+        if s.get(KapatRate, rid):
+            raise DomainError("duplicate_id", "This rate already exists", 409)
+        kind = p.get("kind")
+        if kind not in KAPAT_KINDS:
+            raise DomainError("invalid_kapat_kind", "Kapat must be per litre or a per cent of the milk amount", 422)
+        value = round(_num(p.get("value"), "Rate") * 100)
+        if not 0 <= value <= MAX_KAPAT[kind]:
+            raise DomainError("invalid_kapat_rate", "Enter a valid kapat rate", 422)
+        try:
+            start = date.fromisoformat(str(p.get("from")))
+        except ValueError:
+            raise DomainError("invalid_date", "from must be YYYY-MM-DD", 422)
+        saved = _dt(p.get("client_created_at"))  # set offline: counts from the day the owner set it, not the day it synced
+        first = min(billing.today(), (saved + billing.IST).date()) if saved else billing.today()
+        if start < first:
+            raise DomainError("kapat_past_date", "A new kapat rate cannot start before today", 422)
+        if start > billing.today() + timedelta(days=366):
+            raise DomainError("future_date", "Choose a date within the next year", 422)
+        r = KapatRate(id=rid, dairy_id=user.dairy_id, kind=kind, value=value, from_date=start, created_by=user.id,
+                      rev=_next_rev(s, user.dairy_id))
+        s.add(r)
+        s.flush()
+        return {"rate": kapat_rate_dict(r)}
+
+    def _op_bonus_give(self, s: Session, user: User, p: dict) -> dict:
+        """Festival bonus paid out of farmers' private bonus balances: one farmer or many in one go, never more than a balance."""
+        _need(user, P_KAPAT_MANAGE)
+        items = p.get("items")
+        if not isinstance(items, list) or not 0 < len(items) <= MAX_BONUS_ITEMS:
+            raise DomainError("invalid_items", "Choose at least one farmer", 422)
+        when, note, client_at = _date(p.get("date")), _text(p.get("note"), "Note", 120), _dt(p.get("client_created_at"))
+        seen: set[str] = set()
+        out = []
+        for it in items:
+            it = it if isinstance(it, dict) else {}
+            eid, cust = _uuid(it.get("id")), self._customer(s, user, it.get("customer_id"))
+            if cust.id in seen or s.get(KapatEntry, eid):
+                raise DomainError("duplicate_id", "This bonus was already given", 409)
+            seen.add(cust.id)
+            amount = _paise(it.get("amount"))
+            if amount > self.bonus_balance(s, cust.id):
+                raise DomainError("bonus_over_balance", f"Bonus for {cust.name} is more than the bonus balance", 422)
+            s.add(KapatEntry(id=eid, dairy_id=user.dairy_id, customer_id=cust.id, type="bonus", amount_paise=-amount, note=note,
+                             txn_date=when, created_by=user.id, client_created_at=client_at, rev=_next_rev(s, user.dairy_id)))
+            out.append({"id": eid, "customer_id": cust.id})
+        s.flush()
+        return {"given": [{**o, "bonus_balance": self.bonus_balance(s, o["customer_id"]) / 100} for o in out]}
 
     OPS = {
         "customer.create": "_op_customer_create", "customer.update": "_op_customer_update",
@@ -559,6 +687,8 @@ class DairyService:
         "collection.receipt": "_op_collection_receipt",
         "ledger.adjust": "_op_ledger_adjust", "ledger.payment": "_op_ledger_payment", "rates.save": "_op_rates_save",
         "feed.product.save": "_op_feed_product_save", "feed.issue": "_op_feed_issue", "bill.create": "_op_bill_create",
+        "bill.void": "_op_bill_void", "bill.cycle.save": "_op_bill_cycle_save",
+        "kapat.rate.save": "_op_kapat_rate_save", "bonus.give": "_op_bonus_give",
     }
 
     # ---------- idempotent operation processing ----------
@@ -682,6 +812,7 @@ class DairyService:
         upper = dairy.rev
         admin_money = can(user.role, P_BALANCES_VIEW)
         full = can(user.role, P_CUSTOMERS_MANAGE)
+        owner = can(user.role, P_KAPAT_MANAGE)  # the private kapat and bonus balances go to the owner's phones only
 
         def page(model, *extra):
             return s.scalars(select(model).where(model.dairy_id == dairy_id, model.rev > since, model.rev <= upper, *extra)
@@ -690,7 +821,8 @@ class DairyService:
         own = [] if can(user.role, P_COLLECTIONS_VIEW_ALL) else [Collection.created_by == user.id]
         sets = {"customers": page(Customer), "collections": page(Collection, *own), "ledger": page(LedgerEntry) if admin_money else [],
                 "feed_products": page(FeedProduct) if admin_money else [], "feed_issues": page(FeedIssue) if admin_money else [],
-                "bills": page(Bill) if admin_money else []}
+                "bills": page(Bill) if admin_money else [],
+                "kapat_rates": page(KapatRate) if owner else [], "kapat_entries": page(KapatEntry) if owner else []}
         full_pages = [rows[-1].rev for rows in sets.values() if len(rows) == limit]
         cursor = min(full_pages) if full_pages else upper
         sets = {k: [r for r in rows if r.rev <= cursor] for k, rows in sets.items()}
@@ -703,6 +835,9 @@ class DairyService:
             "feed_issues": [feed_issue_dict(f) for f in sets["feed_issues"]],
             "bills": [bill_dict(b) for b in sets["bills"]],
         }
+        if owner:
+            out["kapat_rates"] = [kapat_rate_dict(r) for r in sets["kapat_rates"]]
+            out["kapat_entries"] = [kapat_entry_dict(e) for e in sets["kapat_entries"]]
         rate = s.get(RateConfigRow, dairy_id)
         if rate and since < rate.rev <= cursor:
             out["rate_configs"] = self.rate_configs(s, dairy_id)

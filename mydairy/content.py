@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qsl, urlsplit
 
 from sqlalchemy import and_, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -23,6 +25,52 @@ AD_LIMITS = {"title_en": 120, "title_mr": 120, "body_en": 300, "body_mr": 300, "
              "cta_label_mr": 40, "cta_url": 500}
 AD_DATES = ("starts_at", "ends_at")
 CATEGORIES = ("announcement", "update", "subscription", "alert", "offer")
+# screens an ad or notification button may open inside the app, with the params each one takes:
+# mydairy://<screen>?<param>=<value>. "update" opens the app's store page. Same list as frontend/src/utils/appLink.ts.
+APP_LINKS: dict[str, tuple[str, ...]] = {
+    "home": (), "notifications": (), "subscription": (), "plans": (), "checkout": ("plan", "months"), "invoices": (),
+    "bill-settings": ("cycle",), "collectors": (), "rates": ("milk", "basePrice", "baseFat", "baseSnf"),
+    "bills": ("filter", "cycle", "generate"), "payments": (), "feed": ("give", "add", "name", "category", "unit", "price"),
+    "customers": (), "collect": (), "analytics": (), "pending": (), "update": (),
+    # actions instead of screens: phone dialer, WhatsApp chat
+    "call": ("phone",), "whatsapp": ("phone", "text"),
+}
+_NUM = r"\d{1,6}(\.\d{1,2})?"
+# allowed values per param (full match); params not listed take any text up to 200 characters
+LINK_VALUES: dict[str, str] = {
+    "plan": r"\d{1,9}", "months": r"1|12", "filter": r"unpaid|paid", "generate": r"1", "give": r"1", "add": r"1",
+    "category": r"feed|mineral", "unit": r"bag|kg|litre|pack", "price": _NUM, "milk": r"cow|buffalo",
+    "basePrice": _NUM, "baseFat": _NUM, "baseSnf": _NUM, "phone": r"\+?\d{10,13}",
+}
+_CYCLE_FOR = {"bills": r"prev", "bill-settings": r"10|15|month|week"}
+
+
+def check_link(url: str) -> None:
+    """A button link must be https://… or an app screen from APP_LINKS with only that screen's params."""
+    if url.startswith("https://"):
+        if " " in url or len(url) < 12:
+            raise DomainError("invalid_url", "That web link does not look right", 422)
+        return
+    if not url.startswith("mydairy://"):
+        raise DomainError("invalid_url", "The link must start with https:// or mydairy://", 422)
+    parts = urlsplit(url)
+    screen = (parts.netloc + parts.path).strip("/")
+    if screen not in APP_LINKS:
+        raise DomainError("invalid_url", f"Unknown app screen '{screen}'. Use one of: {', '.join(APP_LINKS)}", 422)
+    try:
+        params = parse_qsl(parts.query, keep_blank_values=True, strict_parsing=bool(parts.query))
+    except ValueError:
+        raise DomainError("invalid_url", "The link's parameters are not written as name=value&name=value", 422)
+    bad = [k for k, _ in params if k not in APP_LINKS[screen]]
+    if bad:
+        allowed = ", ".join(APP_LINKS[screen]) or "none"
+        raise DomainError("invalid_url", f"'{screen}' does not take {', '.join(bad)} (it takes: {allowed})", 422)
+    for k, v in params:
+        rule = _CYCLE_FOR[screen] if k == "cycle" else LINK_VALUES.get(k)
+        if (rule and not re.fullmatch(rule, v)) or len(v) > 200:
+            raise DomainError("invalid_url", f"'{v}' is not a valid {k}", 422)
+    if screen in ("call", "whatsapp") and not dict(params).get("phone"):
+        raise DomainError("invalid_url", "Add the phone number to call", 422)
 MAX_IMAGE_BYTES = 400 * 1024
 IMAGE_TYPES = {b"\x89PNG\r\n\x1a\n": "image/png", b"\xff\xd8\xff": "image/jpeg", b"RIFF": "image/webp"}
 
@@ -65,7 +113,8 @@ def list_ads(s: Session, base_url: str = "") -> dict:
 
 def note_dict(n: Notification) -> dict:
     return {"id": n.seq, "category": n.category, "title_en": n.title_en, "title_mr": n.title_mr, "body_en": n.body_en,
-            "body_mr": n.body_mr, "is_sample": n.is_sample, "created_at": _iso(n.scheduled_at or n.created_at)}
+            "body_mr": n.body_mr, "is_sample": n.is_sample, "created_at": _iso(n.scheduled_at or n.created_at),
+            "cta_label_en": n.cta_label_en, "cta_label_mr": n.cta_label_mr, "cta_url": n.cta_url}
 
 
 def release_due(s: Session) -> None:
@@ -144,8 +193,8 @@ def save_ad(s: Session, data: dict, ad_id: int | None = None, staff_id: int | No
         ad.image_id = data["image_id"] or None
     if not (ad.title_en or ad.image_url or ad.image_id):
         raise DomainError("required", "An ad needs a title or an image", 422)
-    if ad.cta_url and not ad.cta_url.startswith(("https://", "mydairy://")):
-        raise DomainError("invalid_link", "Links must start with https:// or mydairy://", 422)
+    if ad.cta_url:
+        check_link(ad.cta_url)
     if not ad_id and "sort" not in data:
         ad.sort = (s.scalar(select(func.max(Ad.sort))) or 0) + 1
     s.add(ad)
@@ -199,11 +248,19 @@ def send_notification(s: Session, data: dict, staff_id: int | None = None) -> No
     if when and when > now + timedelta(days=60):
         raise DomainError("invalid_date", "Schedule at most 60 days ahead", 422)
     targets, label = resolve_audience(s, data.get("audience", "all"), data.get("audience_values") or [])
+    cta_url = _text(data, "cta_url", 500)
+    cta_label_en, cta_label_mr = _text(data, "cta_label_en", 40), _text(data, "cta_label_mr", 40)
+    if cta_url:
+        check_link(cta_url)
+        if not cta_label_en:
+            raise DomainError("required", "cta_label_en is required when the button has a link", 422)
+    elif cta_label_en or cta_label_mr:
+        raise DomainError("required", "cta_url is required when the button has a label", 422)
     n = Notification(category=category, title_en=_text(data, "title_en", 80, True), title_mr=_text(data, "title_mr", 80),
                      body_en=_text(data, "body_en", 240), body_mr=_text(data, "body_mr", 240), is_sample=False,
                      audience="all" if targets is None else "targets", audience_label=label, scheduled_at=when,
                      recipient_count=s.scalar(select(func.count()).select_from(Dairy)) if targets is None else len(targets),
-                     created_by=staff_id)
+                     created_by=staff_id, cta_label_en=cta_label_en, cta_label_mr=cta_label_mr, cta_url=cta_url)
     s.add(n)
     s.flush()
     for dairy_id in targets or []:
@@ -247,6 +304,7 @@ def renewal_reminder(s: Session, dairy_ids: list[int], staff_id: int | None = No
         "title_en": "Renew your MyDairy plan", "title_mr": "तुमचा MyDairy प्लॅन नूतनीकरण करा",
         "body_en": "Your plan ends soon. Renew it to keep adding collections. Open You → Subscription.",
         "body_mr": "तुमचा प्लॅन लवकरच संपत आहे. नवीन संकलन सुरू ठेवण्यासाठी नूतनीकरण करा. तुम्ही → सदस्यता उघडा.",
+        "cta_label_en": "Renew now", "cta_label_mr": "आता नूतनीकरण करा", "cta_url": "mydairy://subscription",
     }, staff_id)
 
 
