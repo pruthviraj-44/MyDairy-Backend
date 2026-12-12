@@ -55,7 +55,7 @@ def load_settings() -> Settings:
         jwt_secret=os.environ.get("JWT_SECRET", ""),
         otp_hmac_secret=os.environ.get("OTP_HMAC_SECRET", ""),
         access_minutes=int(os.environ.get("ACCESS_TOKEN_MINUTES", "30")),
-        refresh_days=int(os.environ.get("REFRESH_TOKEN_DAYS", "60")),
+        refresh_days=int(os.environ.get("REFRESH_TOKEN_DAYS", "30")),
         otp_ttl_seconds=int(os.environ.get("OTP_TTL_SECONDS", "300")),
         otp_max_attempts=int(os.environ.get("OTP_MAX_ATTEMPTS", "5")),
         otp_max_requests=int(os.environ.get("OTP_MAX_REQUESTS_PER_15MIN", "5")),

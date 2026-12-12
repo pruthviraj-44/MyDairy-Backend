@@ -1,4 +1,4 @@
-"""Authentication: phone + OTP, short-lived access JWT, rotating refresh sessions.
+"""Authentication: phone + OTP, short-lived access JWT, long-lived refresh sessions.
 
 The OTP sender is an abstraction (`OtpSender`). The demo sender delivers nothing and the OTP is
 echoed back only while DEMO_MODE is on; swap in a real SMS sender without touching the app.
@@ -106,37 +106,42 @@ class AuthService:
     def _elsewhere() -> DomainError:
         return DomainError("signed_in_elsewhere", "This account was signed in on another phone. Sign in again to use it here.", 401)
 
-    def _issue(self, s: Session, user: User) -> dict:
+    def _access(self, user: User, sid: str) -> str:
         now = utcnow()
-        sid = new_id()
-        access = jwt.encode(
+        return jwt.encode(
             {"sub": str(user.id), "role": user.role, "type": "access", "iat": now, "exp": now + timedelta(minutes=self.cfg.access_minutes),
              "jti": secrets.token_hex(8), "sid": sid},
             self.cfg.jwt_secret, algorithm="HS256")
-        refresh = secrets.token_urlsafe(48)
-        s.add(RefreshSession(id=sid, user_id=user.id, digest=self._digest(refresh), expires_at=now + timedelta(days=self.cfg.refresh_days)))
-        s.commit()
-        return {"access_token": access, "refresh_token": refresh, "token_type": "bearer",
+
+    def _tokens(self, user: User, sid: str, refresh: str) -> dict:
+        return {"access_token": self._access(user, sid), "refresh_token": refresh, "token_type": "bearer",
                 "expires_in": self.cfg.access_minutes * 60, "user": user_dict(user)}
 
+    def _issue(self, s: Session, user: User) -> dict:
+        sid = new_id()
+        refresh = secrets.token_urlsafe(48)
+        s.add(RefreshSession(id=sid, user_id=user.id, digest=self._digest(refresh),
+                             expires_at=utcnow() + timedelta(days=self.cfg.refresh_days)))
+        s.commit()
+        return self._tokens(user, sid, refresh)
+
     def refresh(self, s: Session, refresh_token: str) -> dict:
+        """New access token for the same session. The refresh token is not rotated: a phone whose reply was lost (slow
+        server start, weak signal, app closed mid-request) still holds a working token, so it is never signed out for
+        that. The session lasts `refresh_days` since the phone last refreshed; it ends earlier only by signing in on
+        another phone, signing out, or the account being turned off."""
         bad = DomainError("session_expired", "Session expired. Please sign in again.", 401)
         row = s.scalar(select(RefreshSession).where(RefreshSession.digest == self._digest(refresh_token or "")))
         if not row or row.expires_at < utcnow():
             raise bad
         if row.revoked:
-            if row.revoked_reason == "replaced":
-                raise self._elsewhere()
-            if row.revoked_reason in ("rotated", ""):
-                # Reuse of a rotated token: treat as theft and end every session of this user.
-                self._end_sessions(s, row.user_id, "reuse")
-                s.commit()
-            raise bad
+            raise self._elsewhere() if row.revoked_reason == "replaced" else bad
         user = s.get(User, row.user_id)
         if not user or not user.active:
             raise bad
-        row.revoked, row.revoked_reason = True, "rotated"
-        return self._issue(s, user)
+        row.expires_at = utcnow() + timedelta(days=self.cfg.refresh_days)
+        s.commit()
+        return self._tokens(user, row.id, refresh_token)
 
     def logout(self, s: Session, refresh_token: str) -> None:
         s.execute(update(RefreshSession).where(RefreshSession.digest == self._digest(refresh_token or ""), RefreshSession.revoked.is_(False))
@@ -161,7 +166,7 @@ class AuthService:
             raise bad
         if sid:  # tokens from before sessions were checked carry no sid; they expire within ACCESS_TOKEN_MINUTES
             row = s.get(RefreshSession, str(sid))
-            # "rotated" is fine: the phone refreshed and this access token is still within its lifetime
+            # "rotated" (sessions from before refresh tokens stopped rotating) is fine: still within its lifetime
             if not row or row.user_id != user.id or (row.revoked and row.revoked_reason != "rotated"):
                 raise self._elsewhere() if row is not None and row.revoked_reason == "replaced" else bad
         return user

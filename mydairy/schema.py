@@ -98,7 +98,7 @@ class RefreshSession(Base):
     digest: Mapped[str] = mapped_column(String(64), unique=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime)
     revoked: Mapped[bool] = mapped_column(Boolean, default=False)
-    # rotated / replaced / logout / logout_all / reuse / deactivated ("" = ended by a refresh before migration 0011)
+    # rotated (before refresh tokens stopped rotating) / replaced / logout / logout_all / reuse / deactivated ("" = ended by a refresh before migration 0011)
     revoked_reason: Mapped[str] = mapped_column(String(20), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 

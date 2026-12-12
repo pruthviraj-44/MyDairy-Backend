@@ -1,4 +1,5 @@
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -7,6 +8,7 @@ from conftest import LOC, P, Api, add_customer, collect, login, uid
 from mydairy.api import create_app
 from mydairy.config import load_settings
 from mydairy.rate_engine import RateEngine
+from mydairy.schema import utcnow
 
 
 def test_rate_engine_cumulative():
@@ -51,13 +53,30 @@ class TestAuth:
         with TestClient(create_app(cfg)) as c:
             assert "demo_otp" not in c.post(P + "/auth/otp/request", json={"phone": "9876543210"}).json()
 
-    def test_refresh_rotation_and_reuse(self, client):
+    def test_refresh_keeps_token_and_slides_expiry(self, client):
         t = login(client)
+        from mydairy.schema import RefreshSession
+        with client.app_ref.state.session_factory() as s:
+            s.query(RefreshSession).update({"expires_at": utcnow() + timedelta(days=10)})
+            s.commit()
         r1 = client.post(P + "/auth/refresh", json={"refresh_token": t["refresh_token"]})
-        assert r1.status_code == 200
-        # old token reused -> rejected and every session revoked
-        assert client.post(P + "/auth/refresh", json={"refresh_token": t["refresh_token"]}).status_code == 401
-        assert client.post(P + "/auth/refresh", json={"refresh_token": r1.json()["refresh_token"]}).status_code == 401
+        assert r1.status_code == 200 and r1.json()["refresh_token"] == t["refresh_token"]
+        # the 30 days start again from this refresh
+        with client.app_ref.state.session_factory() as s:
+            assert s.query(RefreshSession).one().expires_at > utcnow() + timedelta(days=29)
+        # a reply lost on the way (the phone still holds the same token) does not sign the phone out
+        r2 = client.post(P + "/auth/refresh", json={"refresh_token": t["refresh_token"]})
+        assert r2.status_code == 200
+        assert Api(client, r2.json()["access_token"]).get("/me").status_code == 200
+
+    def test_refresh_after_30_idle_days_is_rejected(self, client):
+        t = login(client)
+        from mydairy.schema import RefreshSession
+        with client.app_ref.state.session_factory() as s:
+            s.query(RefreshSession).update({"expires_at": utcnow() - timedelta(minutes=1)})
+            s.commit()
+        r = client.post(P + "/auth/refresh", json={"refresh_token": t["refresh_token"]})
+        assert r.status_code == 401 and r.json()["error"]["code"] == "session_expired"
 
     def test_one_profile_one_session(self, client):
         old = login(client)

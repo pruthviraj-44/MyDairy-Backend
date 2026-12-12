@@ -97,15 +97,12 @@ class TestHealthAndAuth:
         again = _req("POST", "/auth/otp/verify", json={"challenge_id": r["challenge_id"], "otp": r["demo_otp"]})
         assert again.status_code == 400
 
-    def test_refresh_rotation_and_reuse_revokes(self):
+    def test_refresh_keeps_the_same_token(self):
         _, refresh, _ = otp_login()
         r1 = _req("POST", "/auth/refresh", json={"refresh_token": refresh})
-        assert r1.status_code == 200
-        new_refresh = r1.json()["refresh_token"]
-        # Reuse OLD -> 401
-        assert _req("POST", "/auth/refresh", json={"refresh_token": refresh}).status_code == 401
-        # Newer one should also be revoked by reuse detection
-        assert _req("POST", "/auth/refresh", json={"refresh_token": new_refresh}).status_code == 401
+        assert r1.status_code == 200 and r1.json()["refresh_token"] == refresh
+        # refreshing again with the same token works (a lost reply must not sign the phone out)
+        assert _req("POST", "/auth/refresh", json={"refresh_token": refresh}).status_code == 200
 
 
 # -------------------------------------------------------------- setup gating

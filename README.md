@@ -53,7 +53,7 @@ Roles: super admin (everything), finance (payments, plans on dairies, collectors
 | `PUBLIC_BASE_URL` | empty | `https://` address of this API (used in ad image links) |
 | `STAFF_IDLE_HOURS`, `STAFF_SESSION_DAYS` | 12 / 7 | admin panel sign-out after idle hours / at most days |
 | `OTP_MAX_REQUESTS_PER_15MIN` | `30` | `3`–`5` |
-| `ACCESS_TOKEN_MINUTES`, `REFRESH_TOKEN_DAYS`, `OTP_TTL_SECONDS`, `OTP_MAX_ATTEMPTS` | 30 / 60 / 300 / 5 | as needed |
+| `ACCESS_TOKEN_MINUTES`, `REFRESH_TOKEN_DAYS`, `OTP_TTL_SECONDS`, `OTP_MAX_ATTEMPTS` | 30 / 30 / 300 / 5 | as needed |
 
 `COMPANY_ADMIN_TOKEN` is no longer used: the old `/api/v1/company/*` API was replaced by the staff-only `/api/v1/admin/*`.
 
